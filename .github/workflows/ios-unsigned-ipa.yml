@@ -48,12 +48,13 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
-      - name: Setup pnpm and Node.js
-        uses: pnpm/setup@v2
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
         with:
-          runtime: node@22
-          cache: true
-          install: false
+          node-version: "22"
+
+      - name: Install pnpm
+        run: npm install -g pnpm@11.22.0 && pnpm -v
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
