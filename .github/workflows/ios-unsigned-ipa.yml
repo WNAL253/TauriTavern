@@ -17,13 +17,23 @@ on:
         required: false
         default: true
         type: boolean
+      runner:
+        description: "GitHub Actions macOS runner label"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: read
 
 jobs:
   build-ios-unsigned:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
