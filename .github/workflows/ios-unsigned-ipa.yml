@@ -66,41 +66,43 @@ jobs:
         if: ${{ inputs.enable_http != false }}
         run: ./scripts/ci/configure-mobile-http.sh enable ios
 
-      - name: Stage iOS bundled resources
+      - name: Disable code signing in Xcode project for unsigned IPA build
         run: |
           set -euo pipefail
-          assets_dir="src-tauri/crates/tauritavern/gen/apple/assets"
-          rm -rf "$assets_dir"
-          mkdir -p "$assets_dir/default" "$assets_dir/frontend-templates"
-          cp -R default/. "$assets_dir/default/"
-          cp -R src/scripts/templates/. "$assets_dir/frontend-templates/"
+          pbx="src-tauri/crates/tauritavern/gen/apple/tauritavern.xcodeproj/project.pbxproj"
+          perl -0pi -e '
+            s/^\s*CODE_SIGN_ENTITLEMENTS = .*;\n//mg;
+            s/CODE_SIGN_IDENTITY = "iPhone Developer";/CODE_SIGNING_ALLOWED = NO;\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGN_STYLE = Manual;\n\t\t\t\tCODE_SIGN_IDENTITY = "";/g;
+          ' "$pbx"
+          grep -n -E "CODE_SIGN" "$pbx"
 
-      - name: Archive unsigned iOS app
+      - name: Build unsigned iOS archive via Tauri CLI
         env:
           TAURITAVERN_IOS_POLICY_PROFILE: ${{ inputs.ios_policy_profile || 'full' }}
           TAURITAVERN_SKIP_WEB_BUILD: "1"
         run: |
           set -euo pipefail
-          mkdir -p build
-          xcodebuild archive \
-            -project src-tauri/crates/tauritavern/gen/apple/tauritavern.xcodeproj \
-            -scheme tauritavern_iOS \
-            -configuration release \
-            -destination "generic/platform=iOS" \
-            -sdk iphoneos \
-            -archivePath "$PWD/build/TauriTavern.xcarchive" \
-            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            CODE_SIGN_ENTITLEMENTS=""
+          # `tauri ios build` runs `xcodebuild archive` (producing the unsigned .app inside .xcarchive)
+          # and then attempts `xcodebuild -exportArchive`, which fails without a signing certificate.
+          set +e
+          pnpm run ios:build -- --verbose
+          tauri_exit=$?
+          set -e
+          echo "tauri ios build exited with status $tauri_exit"
+
+          app_path=$(find src-tauri/crates/tauritavern/gen/apple/build -type d -name 'TauriTavern.app' -print -quit || true)
+          if [ -z "$app_path" ]; then
+            echo "error: TauriTavern.app was not produced by xcodebuild archive" >&2
+            exit 1
+          fi
+          echo "Found built app bundle at: $app_path"
 
       - name: Verify iOS 15 binary compatibility and package unsigned IPA
         id: package
         run: |
           set -euo pipefail
-          app_path="$PWD/build/TauriTavern.xcarchive/Products/Applications/TauriTavern.app"
+          app_path=$(find src-tauri/crates/tauritavern/gen/apple/build -type d -name 'TauriTavern.app' -print -quit)
+          test -n "$app_path"
           test -d "$app_path"
           test -d "$app_path/assets/default"
           test -d "$app_path/assets/frontend-templates"
@@ -116,6 +118,7 @@ jobs:
             exit 1
           fi
 
+          mkdir -p "$PWD/build"
           ipa_name="TauriTavern-${version}-ios15-unsigned.ipa"
           ipa_path="$PWD/build/$ipa_name"
           stage_dir="$PWD/build/ipa-stage"
