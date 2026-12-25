@@ -41,11 +41,15 @@ unsafe fn disable_content_inset_adjustment(wkwebview: &objc2::runtime::AnyObject
 
 /// Page text keeps the size its CSS sets, at any view width.
 unsafe fn disable_text_autosizing(wkwebview: &objc2::runtime::AnyObject) {
-    use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
+    use objc2::{msg_send, sel};
 
     let configuration: Retained<AnyObject> = unsafe { msg_send![wkwebview, configuration] };
     let preferences: Retained<AnyObject> = unsafe { msg_send![&*configuration, preferences] };
-    let _: () = unsafe { msg_send![&*preferences, _setTextAutosizingEnabled: Bool::NO] };
+    let supported: Bool =
+        unsafe { msg_send![&*preferences, respondsToSelector: sel!(_setTextAutosizingEnabled:)] };
+    if supported.as_bool() {
+        let _: () = unsafe { msg_send![&*preferences, _setTextAutosizingEnabled: Bool::NO] };
+    }
 }

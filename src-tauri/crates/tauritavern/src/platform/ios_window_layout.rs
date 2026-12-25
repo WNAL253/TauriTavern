@@ -12,7 +12,7 @@ use objc2_ui_kit::{
     UIGestureRecognizerState, UIImage, UIImageView, UILayoutGuide, UILayoutPriorityDefaultHigh,
     UIPanGestureRecognizer, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior,
     UIScrollViewKeyboardDismissMode, UIStatusBarStyle, UIView, UIViewAutoresizing,
-    UIViewLayoutRegion, UIViewLayoutRegionAdaptivityAxis,
+    UIViewLayoutRegionAdaptivityAxis,
 };
 use tauri::{AppHandle, WebviewWindow};
 use tt_adapter_media::window_backdrop::{BackdropStrip, StripEdge};
@@ -252,19 +252,37 @@ impl WindowHost {
         {
             return false;
         }
-        let constraint = slot.get_or_insert_with(|| {
-            let corners = self.layoutGuideForLayoutRegion(
-                &UIViewLayoutRegion::safeAreaLayoutRegionWithCornerAdaptation(
-                    UIViewLayoutRegionAdaptivityAxis::Vertical,
-                ),
-            );
-            self.ivars()
+        if slot.is_none() {
+            if !avoid {
+                return false;
+            }
+            let Some(region_cls) = AnyClass::get(c"UIViewLayoutRegion") else {
+                return false;
+            };
+            let region: Option<Retained<AnyObject>> = unsafe {
+                msg_send![
+                    region_cls,
+                    safeAreaLayoutRegionWithCornerAdaptation: UIViewLayoutRegionAdaptivityAxis::Vertical
+                ]
+            };
+            let Some(region) = region else {
+                return false;
+            };
+            let corners: Retained<UILayoutGuide> =
+                unsafe { msg_send![self, layoutGuideForLayoutRegion: &*region] };
+            let constraint = self
+                .ivars()
                 .content
                 .topAnchor()
-                .constraintGreaterThanOrEqualToAnchor(&corners.topAnchor())
-        });
-        constraint.setActive(avoid);
-        true
+                .constraintGreaterThanOrEqualToAnchor(&corners.topAnchor());
+            *slot = Some(constraint);
+        }
+        if let Some(constraint) = slot.as_ref() {
+            constraint.setActive(avoid);
+            true
+        } else {
+            false
+        }
     }
 
     fn place_drawer_bar(&self, system_bar: Option<SystemBar>) {

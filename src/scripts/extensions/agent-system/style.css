@@ -21,6 +21,21 @@
     color: var(--SmartThemeBodyColor);
 }
 
+@supports not (color: color-mix(in srgb, red, blue)) {
+    .ttas-root {
+        --ttas-border: var(--SmartThemeBorderColor);
+        --ttas-border-soft: var(--SmartThemeBorderColor);
+        --ttas-surface: var(--SmartThemeBlurTintColor);
+        --ttas-surface-soft: var(--black20a);
+        --ttas-surface-strong: var(--black30a);
+        --ttas-surface-raised: var(--SmartThemeBlurTintColor);
+        --ttas-accent-soft: var(--black20a);
+        --ttas-accent-strong: var(--ttas-accent);
+        --ttas-muted: var(--SmartThemeEmColor);
+        --ttas-shadow: 0 20px 64px var(--black70a);
+    }
+}
+
 .ttas-root,
 .ttas-root * {
     box-sizing: border-box;

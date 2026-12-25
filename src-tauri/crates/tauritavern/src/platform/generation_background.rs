@@ -152,14 +152,13 @@ mod ios {
 
     use block2::RcBlock;
     use dispatch2::DispatchQueue;
-    use objc2::rc::Retained;
+    use objc2::rc::{Allocated, Retained};
     use objc2::runtime::AnyClass;
-    use objc2::{AnyThread, MainThreadMarker};
+    use objc2::{MainThreadMarker, msg_send};
     use objc2_background_tasks::{
-        BGContinuedProcessingTask, BGContinuedProcessingTaskRequest,
-        BGContinuedProcessingTaskRequestSubmissionStrategy, BGTask, BGTaskScheduler,
+        BGContinuedProcessingTaskRequestSubmissionStrategy, BGTask, BGTaskRequest, BGTaskScheduler,
     };
-    use objc2_foundation::{NSProgressReporting, NSString};
+    use objc2_foundation::{NSProgress, NSString};
     use objc2_ui_kit::{UIApplication, UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
     use tauri::AppHandle;
     use tauri_plugin_notification::{NotificationExt, PermissionState};
@@ -171,7 +170,7 @@ mod ios {
     const CONTINUED_TASK_PREFIX: &str = "com.tauritavern.client.ai-generation";
 
     thread_local! {
-        static CONTINUED_TASKS: RefCell<HashMap<String, Retained<BGContinuedProcessingTask>>> =
+        static CONTINUED_TASKS: RefCell<HashMap<String, Retained<BGTask>>> =
             RefCell::new(HashMap::new());
     }
 
@@ -272,9 +271,18 @@ mod ios {
                     let launch_handler: RcBlock<dyn Fn(NonNull<BGTask>)> =
                         RcBlock::new(move |raw_task: NonNull<BGTask>| {
                             let task = unsafe { Retained::retain(raw_task.as_ptr()) }
-                                .expect("BGTaskScheduler supplied a null task")
-                                .downcast::<BGContinuedProcessingTask>()
-                                .expect("BGTaskScheduler supplied the wrong task type");
+                                .expect("BGTaskScheduler supplied a null task");
+                            let Some(continued_cls) = AnyClass::get(c"BGContinuedProcessingTask")
+                            else {
+                                unsafe { task.setTaskCompletedWithSuccess(false) };
+                                return;
+                            };
+                            let is_continued: bool =
+                                unsafe { msg_send![&*task, isKindOfClass: continued_cls] };
+                            if !is_continued {
+                                unsafe { task.setTaskCompletedWithSuccess(false) };
+                                return;
+                            }
                             let Some(active) = launch_active.upgrade() else {
                                 unsafe { task.setTaskCompletedWithSuccess(false) };
                                 return;
@@ -289,7 +297,7 @@ mod ios {
                                 return;
                             };
 
-                            let progress = task.progress();
+                            let progress = task_progress(&task);
                             progress.setTotalUnitCount(-1);
                             progress.setCompletedUnitCount(to_progress_units(completed_units));
 
@@ -344,20 +352,35 @@ mod ios {
                             },
                         );
 
+                    let Some(request_cls) = AnyClass::get(c"BGContinuedProcessingTaskRequest")
+                    else {
+                        active
+                            .lock()
+                            .expect("iOS continued task mutex poisoned")
+                            .remove(&task_id);
+                        tracing::warn!(
+                            task_id,
+                            "BGContinuedProcessingTaskRequest is unavailable; generation will continue without background protection"
+                        );
+                        return;
+                    };
                     let title = NSString::from_str("Preparing a reply");
                     let subtitle = NSString::from_str("This may take a moment");
-                    let request = unsafe {
-                        BGContinuedProcessingTaskRequest::initWithIdentifier_title_subtitle(
-                            BGContinuedProcessingTaskRequest::alloc(),
-                            &identifier_string,
-                            &title,
-                            &subtitle,
-                        )
+                    let allocated: Allocated<BGTaskRequest> =
+                        unsafe { msg_send![request_cls, alloc] };
+                    let request: Retained<BGTaskRequest> = unsafe {
+                        msg_send![
+                            allocated,
+                            initWithIdentifier: &*identifier_string,
+                            title: &*title,
+                            subtitle: &*subtitle
+                        ]
                     };
-                    unsafe {
-                        request.setStrategy(
-                            BGContinuedProcessingTaskRequestSubmissionStrategy::Fail,
-                        )
+                    let _: () = unsafe {
+                        msg_send![
+                            &*request,
+                            setStrategy: BGContinuedProcessingTaskRequestSubmissionStrategy::Fail
+                        ]
                     };
                     if let Err(error) = unsafe { scheduler.submitTaskRequest_error(&request) } {
                         active
@@ -409,7 +432,7 @@ mod ios {
                 .run_on_main_thread(move || {
                     CONTINUED_TASKS.with(|tasks| {
                         if let Some(task) = tasks.borrow().get(&task_id) {
-                            task.progress()
+                            task_progress(task)
                                 .setCompletedUnitCount(to_progress_units(completed_units));
                         }
                     });
@@ -474,9 +497,13 @@ mod ios {
         units.min(i64::MAX as u64) as i64
     }
 
-    fn complete_continued_task(task: &BGContinuedProcessingTask, succeeded: bool) {
+    fn task_progress(task: &BGTask) -> Retained<NSProgress> {
+        unsafe { msg_send![task, progress] }
+    }
+
+    fn complete_continued_task(task: &BGTask, succeeded: bool) {
         if succeeded {
-            let progress = task.progress();
+            let progress = task_progress(task);
             let total = progress.completedUnitCount().max(1);
             progress.setTotalUnitCount(total);
             progress.setCompletedUnitCount(total);

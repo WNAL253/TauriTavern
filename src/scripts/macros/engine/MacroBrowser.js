@@ -332,7 +332,15 @@ export function formatMacroSignature(macro) {
         if (macro.aliasOf) {
             // Replace all occurrences of the macro name with the alias for this list
             const escapedMainName = escapeRegex(macro.aliasOf);
-            return macro.displayOverride.replace(new RegExp(`(?<=[\\b{\\s])${escapedMainName}(?=[\\b}:\\s])`, 'g'), `${macro.name}`);
+            try {
+                return macro.displayOverride.replace(new RegExp(`(?<=[\\b{\\s])${escapedMainName}(?=[\\b}:\\s])`, 'g'), `${macro.name}`);
+            } catch {
+                // Fallback for engines without RegExp lookbehind (Safari < 16.4 / iOS 15)
+                return macro.displayOverride.replace(
+                    new RegExp(`(^|[{\\s])${escapedMainName}(?=[}:\\s]|$)`, 'g'),
+                    (_, prefix) => `${prefix}${macro.name}`,
+                );
+            }
         }
         return macro.displayOverride;
     }

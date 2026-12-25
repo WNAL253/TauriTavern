@@ -10,6 +10,17 @@
     --tt-mcp-danger: color-mix(in srgb, var(--fullred) 72%, var(--SmartThemeBodyColor));
 }
 
+@supports not (color: color-mix(in srgb, red, blue)) {
+    .tt-mcp-root,
+    .tt-mcp-add-form,
+    .tt-mcp-confirm,
+    .tt-mcp-test,
+    .tt-mcp-tool-dialog {
+        --tt-mcp-line: var(--SmartThemeBorderColor);
+        --tt-mcp-danger: var(--fullred);
+    }
+}
+
 .tt-mcp-root {
     min-width: 0;
     color: var(--SmartThemeBodyColor);

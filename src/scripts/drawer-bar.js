@@ -34,7 +34,7 @@ export function installDrawerBar(context) {
     });
     window.addEventListener('tt-drawer-bar-activate', (event) => {
         // Like the toggles they stand for, native buttons are inert behind a modal.
-        if (document.querySelector(':modal')) return;
+        if (hasOpenModalDialog()) return;
         const control = controls.get(event.detail.id);
         if (!control) {
             console.warn('[TauriTavern] Drawer bar activated an unknown drawer:', event.detail.id);
@@ -60,7 +60,7 @@ async function publish() {
     // Every toggle the stylesheet hides gets a native button, including drawers without a panel.
     for (const drawer of document.querySelectorAll('#top-settings-holder > .drawer')) {
         const toggle = drawer.querySelector(':scope > .drawer-toggle');
-        if (!toggle || !drawer.checkVisibility()) continue;
+        if (!toggle || !isElementVisible(drawer)) continue;
         const panel = getTopLevelDrawerPanel(toggle);
         if (!trackedToggles.has(toggle)) {
             trackedToggles.add(toggle);
@@ -96,4 +96,22 @@ async function publish() {
 function markOf(icon) {
     if (icon?.classList.contains('redOverlayGlow')) return 'alert';
     return icon?.dataset.ttAssistantActivity || null;
+}
+
+function hasOpenModalDialog() {
+    if (typeof CSS !== 'undefined' && CSS.supports?.('selector(:modal)')) {
+        return Boolean(document.querySelector(':modal'));
+    }
+    return Boolean(document.querySelector('dialog[open]'));
+}
+
+function isElementVisible(element) {
+    if (typeof element.checkVisibility === 'function') {
+        return element.checkVisibility();
+    }
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+        return false;
+    }
+    return element.getClientRects().length > 0;
 }

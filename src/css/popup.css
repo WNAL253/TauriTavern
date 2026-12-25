@@ -262,6 +262,7 @@ body.no-blur .popup[open]::backdrop {
         margin-top: 0;
         padding: 8px 10px 10px;
         border-top: 1px solid var(--SmartThemeBorderColor);
+        background: var(--SmartThemeBlurTintColor);
         background: color-mix(in srgb, var(--SmartThemeBlurTintColor) 92%, transparent);
     }
 

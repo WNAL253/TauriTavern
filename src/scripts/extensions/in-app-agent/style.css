@@ -31,6 +31,19 @@
     display: flex; flex-direction: column;
 }
 @supports (color: rgb(from red r g b / 1)) { .ttia-root { --ttia-float: rgb(from var(--SmartThemeBlurTintColor) r g b / 1); } }
+@supports not (color: color-mix(in srgb, red, blue)) {
+    .ttia-root {
+        --ttia-muted: var(--SmartThemeEmColor);
+        --ttia-line: var(--SmartThemeBorderColor);
+        --ttia-field: var(--black20a);
+        --ttia-hover: var(--black20a);
+        --ttia-live: var(--ttia-accent);
+        --ttia-ok: #58b368;
+        --ttia-err: #d0645a;
+        --ttia-shadow: 0 1px 2px var(--SmartThemeShadowColor);
+        --ttia-shadow-lift: 0 10px 30px -12px var(--SmartThemeShadowColor);
+    }
+}
 .ttia-root *, .ttia-root *::before, .ttia-root *::after { box-sizing: border-box; }
 .ttia-root [hidden] { display: none !important; }
 .ttia-assistant { display: flex; flex-direction: column; min-height: 0; height: 100%; width: 100%; align-self: center; flex: 1; }

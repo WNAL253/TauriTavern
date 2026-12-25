@@ -34,8 +34,24 @@ unsafe fn set_native_refresh_rate_preference(wkwebview: &AnyObject) -> Result<()
     let features: Retained<AnyObject> = if supports_features.as_bool() {
         unsafe { msg_send![preferences_class, _features] }
     } else {
+        let supports_experimental: Bool = unsafe {
+            msg_send![
+                preferences_class,
+                respondsToSelector: sel!(_experimentalFeatures)
+            ]
+        };
+        if !supports_experimental.as_bool() {
+            return Err("WebKit feature list selector is unavailable");
+        }
         unsafe { msg_send![preferences_class, _experimentalFeatures] }
     };
+    let can_set_feature: Bool =
+        unsafe { msg_send![&*preferences, respondsToSelector: sel!(_setEnabled:forFeature:)] };
+    let can_get_feature: Bool =
+        unsafe { msg_send![&*preferences, respondsToSelector: sel!(_isEnabledForFeature:)] };
+    if !can_set_feature.as_bool() || !can_get_feature.as_bool() {
+        return Err("WebKit feature toggle selectors are unavailable");
+    }
     let feature_count: usize = unsafe { msg_send![&*features, count] };
     let target_key = NSString::from_str(NATIVE_REFRESH_RATE_FEATURE);
 

@@ -1,0 +1,124 @@
+name: Build iOS 15 Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ios_policy_profile:
+        description: "iOS policy profile (full | ios_internal_full | ios_external_beta)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - ios_internal_full
+          - ios_external_beta
+      enable_http:
+        description: "Allow arbitrary HTTP access in WebView (recommended for local/LAN APIs)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-unsigned:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Xcode and SDK version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E "iphoneos|macosx" || true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@v2
+        with:
+          runtime: node@22
+          cache: true
+          install: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend bundles
+        run: pnpm run web:build
+
+      - name: Configure iOS HTTP transport security
+        if: ${{ inputs.enable_http != false }}
+        run: ./scripts/ci/configure-mobile-http.sh enable ios
+
+      - name: Stage iOS bundled resources
+        run: |
+          set -euo pipefail
+          assets_dir="src-tauri/crates/tauritavern/gen/apple/assets"
+          rm -rf "$assets_dir"
+          mkdir -p "$assets_dir/default" "$assets_dir/frontend-templates"
+          cp -R default/. "$assets_dir/default/"
+          cp -R src/scripts/templates/. "$assets_dir/frontend-templates/"
+
+      - name: Archive unsigned iOS app
+        env:
+          TAURITAVERN_IOS_POLICY_PROFILE: ${{ inputs.ios_policy_profile || 'full' }}
+          TAURITAVERN_SKIP_WEB_BUILD: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild archive \
+            -project src-tauri/crates/tauritavern/gen/apple/tauritavern.xcodeproj \
+            -scheme tauritavern_iOS \
+            -configuration release \
+            -destination "generic/platform=iOS" \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/TauriTavern.xcarchive" \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_ENTITLEMENTS=""
+
+      - name: Verify iOS 15 binary compatibility and package unsigned IPA
+        id: package
+        run: |
+          set -euo pipefail
+          app_path="$PWD/build/TauriTavern.xcarchive/Products/Applications/TauriTavern.app"
+          test -d "$app_path"
+          test -d "$app_path/assets/default"
+          test -d "$app_path/assets/frontend-templates"
+
+          min_os=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app_path/Info.plist")
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Info.plist")
+          echo "MinimumOSVersion=$min_os Version=$version"
+          test "$min_os" = "15.0"
+
+          # Verify no static references to iOS 18+/26+ Objective-C classes remain.
+          if nm -u "$app_path/TauriTavern" | grep -E 'OBJC_CLASS_\$_(UIGlassEffect|UICornerConfiguration|UIViewLayoutRegion|NSSymbolBreatheEffect|BGContinuedProcessingTask|BGContinuedProcessingTaskRequest)'; then
+            echo "error: Found static reference to an iOS 18+/26+ Objective-C class" >&2
+            exit 1
+          fi
+
+          ipa_name="TauriTavern-${version}-ios15-unsigned.ipa"
+          ipa_path="$PWD/build/$ipa_name"
+          stage_dir="$PWD/build/ipa-stage"
+          rm -rf "$stage_dir" "$ipa_path"
+          mkdir -p "$stage_dir/Payload"
+          cp -R "$app_path" "$stage_dir/Payload/TauriTavern.app"
+          (cd "$stage_dir" && zip -qry "$ipa_path" Payload)
+          echo "ipa_name=$ipa_name" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=$ipa_path" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.ipa_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
+          if-no-files-found: error
+          retention-days: 30

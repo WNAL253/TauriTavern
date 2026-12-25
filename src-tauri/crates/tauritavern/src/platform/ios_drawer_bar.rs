@@ -3,16 +3,16 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, available, class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, available, msg_send};
 use objc2_foundation::{NSArray, NSInteger, NSString};
 use objc2_ui_kit::{
     NSLayoutConstraint, NSObjectUIAccessibility, UIAction, UIButton, UIButtonConfiguration,
-    UIButtonConfigurationCornerStyle, UIColor, UICornerConfiguration, UIGlassEffect,
-    UIGlassEffectStyle, UIImage, UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView,
-    UILargeContentViewerInteraction, UILayoutConstraintAxis, UILayoutPriorityDefaultHigh,
-    UIRectEdge, UIStackView, UIStackViewDistribution, UIStatusBarStyle, UITraitEnvironment,
-    UIUserInterfaceStyle, UIView, UIViewLayoutRegion, UIVisualEffectView,
+    UIButtonConfigurationCornerStyle, UIColor, UIEdgeInsets, UIGlassEffectStyle, UIImage,
+    UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView, UILargeContentViewerInteraction,
+    UILayoutConstraintAxis, UILayoutGuide, UILayoutPriorityDefaultHigh, UIRectEdge, UIStackView,
+    UIStackViewDistribution, UIStatusBarStyle, UITraitEnvironment, UIUserInterfaceStyle, UIView,
+    UIVisualEffect, UIVisualEffectView,
 };
 use tauri::WebviewWindow;
 use tt_contracts::window_layout::{DrawerBarEdge, DrawerBarItem, DrawerBarMark};
@@ -57,9 +57,11 @@ impl SystemBar {
     /// The bar region on `edge`, when the system lays it out inside that edge's safe-area inset.
     fn beside_content(host: &UIView, edge: DrawerBarEdge) -> Option<Self> {
         let bar = Self { edge };
+        let region = bar.region()?;
         let size = host.bounds().size;
         let safe = host.safeAreaInsets();
-        let region = host.edgeInsetsForLayoutRegion(&bar.region());
+        let region: UIEdgeInsets =
+            unsafe { msg_send![host, edgeInsetsForLayoutRegion: &*region] };
         let (left, right) = (region.left, size.width - region.right);
         let (top, bottom) = (region.top, size.height - region.bottom);
         let inside_inset = match edge {
@@ -70,15 +72,14 @@ impl SystemBar {
         (left < right && top < bottom && inside_inset).then_some(bar)
     }
 
-    fn region(&self) -> Retained<UIViewLayoutRegion> {
+    fn region(&self) -> Option<Retained<AnyObject>> {
+        let cls = AnyClass::get(c"UIViewLayoutRegion")?;
         let edge = match self.edge {
             DrawerBarEdge::Left => UIRectEdge::Left,
             DrawerBarEdge::Right => UIRectEdge::Right,
             DrawerBarEdge::Top => UIRectEdge::Top,
         };
-        unsafe {
-            msg_send![UIViewLayoutRegion::class(), layoutRegionForBarOnEdge: edge, extent: BAR_EXTENT]
-        }
+        unsafe { msg_send![cls, layoutRegionForBarOnEdge: edge, extent: BAR_EXTENT] }
     }
 
     fn axis(&self) -> UILayoutConstraintAxis {
@@ -145,11 +146,22 @@ pub(super) struct NativeDrawerBar {
 impl NativeDrawerBar {
     pub fn install(host: &UIView, bar: SystemBar, window: WebviewWindow) -> Self {
         let mtm = host.mtm();
-        let guide = host.layoutGuideForLayoutRegion(&bar.region());
-        let glass = UIGlassEffect::effectWithStyle(UIGlassEffectStyle::Regular, mtm);
+        let region = bar
+            .region()
+            .expect("UIViewLayoutRegion is available when hosting a system drawer bar");
+        let guide: Retained<UILayoutGuide> =
+            unsafe { msg_send![host, layoutGuideForLayoutRegion: &*region] };
+        let glass: Option<Retained<UIVisualEffect>> = AnyClass::get(c"UIGlassEffect")
+            .and_then(|cls| unsafe { msg_send![cls, effectWithStyle: UIGlassEffectStyle::Regular] });
         let capsule =
-            UIVisualEffectView::initWithEffect(UIVisualEffectView::alloc(mtm), Some(&glass));
-        capsule.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+            UIVisualEffectView::initWithEffect(UIVisualEffectView::alloc(mtm), glass.as_deref());
+        if let Some(corner_cls) = AnyClass::get(c"UICornerConfiguration") {
+            let corner: Option<Retained<AnyObject>> =
+                unsafe { msg_send![corner_cls, capsuleConfiguration] };
+            if let Some(corner) = corner {
+                let _: () = unsafe { msg_send![&*capsule, setCornerConfiguration: &*corner] };
+            }
+        }
         capsule.setTranslatesAutoresizingMaskIntoConstraints(false);
         let stack = UIStackView::initWithArrangedSubviews(UIStackView::alloc(mtm), &NSArray::new());
         stack.setAxis(bar.axis());
@@ -334,11 +346,14 @@ impl DrawerButton {
         }
         self.dot = bar_item.dot.as_ref().map(|image| {
             let dot = add_dot(&self.button, image, mtm);
-            if self.mark == Some(DrawerBarMark::Working) {
+            if self.mark == Some(DrawerBarMark::Working)
+                && let Some(effect_cls) = AnyClass::get(c"NSSymbolBreatheEffect")
+            {
                 // The page's badge breathes while work runs.
-                let effect: Retained<AnyObject> =
-                    unsafe { msg_send![class!(NSSymbolBreatheEffect), effect] };
-                let _: () = unsafe { msg_send![&*dot, addSymbolEffect: &*effect] };
+                let effect: Option<Retained<AnyObject>> = unsafe { msg_send![effect_cls, effect] };
+                if let Some(effect) = effect {
+                    let _: () = unsafe { msg_send![&*dot, addSymbolEffect: &*effect] };
+                }
             }
             dot
         });
