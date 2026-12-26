@@ -3,10 +3,12 @@
 use std::cell::{Cell, RefCell};
 
 use dispatch2::DispatchQueue;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-use objc2::{ClassType, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
-use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2::{
+    ClassType, DefinedClass, MainThreadOnly, Message, available, define_class, msg_send, sel,
+};
+use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_ui_kit::{
     NSLayoutConstraint, UIColor, UIGestureRecognizer, UIGestureRecognizerDelegate,
     UIGestureRecognizerState, UIImage, UIImageView, UILayoutGuide, UILayoutPriorityDefaultHigh,
@@ -26,6 +28,10 @@ use tt_domain::errors::DomainError;
 
 struct WindowHostIvars {
     window: WebviewWindow,
+    webview: Retained<UIView>,
+    legacy_constraints: RefCell<Vec<Retained<NSLayoutConstraint>>>,
+    legacy_bottom_constraint: RefCell<Option<Retained<NSLayoutConstraint>>>,
+    debug_label: RefCell<Option<Retained<UIView>>>,
     snapshot: RefCell<Option<WindowSnapshot>>,
     wallpaper_token: Cell<u64>,
     color: Cell<[u8; 3]>,
@@ -55,10 +61,66 @@ define_class!(
     unsafe impl NSObjectProtocol for WindowHost {}
 
     impl WindowHost {
+        #[unsafe(method(didAddSubview:))]
+        fn did_add_subview(&self, subview: &UIView) {
+            unsafe { let _: () = msg_send![super(self), didAddSubview: subview]; }
+            if std::ptr::eq(subview, &*self.ivars().webview) {
+                let constraints = self.ivars().legacy_constraints.borrow();
+                if !constraints.is_empty() {
+                    NSLayoutConstraint::activateConstraints(
+                        &NSArray::from_retained_slice(&constraints),
+                        self.mtm(),
+                    );
+                    self.setNeedsLayout();
+                }
+            }
+        }
+
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
             unsafe { let _: () = msg_send![super(self), layoutSubviews]; }
             self.publish_window();
+            self.update_debug_label();
+        }
+
+        #[unsafe(method(ttKeyboardWillChangeFrame:))]
+        fn tt_keyboard_will_change_frame(&self, notification: &AnyObject) {
+            let Some(constraint) = self.ivars().legacy_bottom_constraint.borrow().clone() else {
+                return;
+            };
+            let user_info: Option<Retained<AnyObject>> =
+                unsafe { msg_send![notification, userInfo] };
+            let Some(user_info) = user_info else {
+                return;
+            };
+            let key = NSString::from_str("UIKeyboardFrameEndUserInfoKey");
+            let value: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*user_info, objectForKey: &*key] };
+            let Some(value) = value else {
+                return;
+            };
+            let screen_rect: NSRect = unsafe { msg_send![&*value, CGRectValue] };
+            let local_rect: NSRect = unsafe {
+                msg_send![self, convertRect: screen_rect, fromView: Option::<&UIView>::None]
+            };
+            let safe_bottom_y = self.bounds().size.height - self.safeAreaInsets().bottom;
+            let max_overlap = (self.bounds().size.height * 0.7).max(0.0);
+            let overlap = (safe_bottom_y - local_rect.origin.y).clamp(0.0, max_overlap);
+            unsafe {
+                let _: () = msg_send![&*constraint, setConstant: -overlap];
+            }
+            self.setNeedsLayout();
+        }
+
+        #[unsafe(method(ttKeyboardWillHide:))]
+        fn tt_keyboard_will_hide(&self, _notification: &AnyObject) {
+            let Some(constraint) = self.ivars().legacy_bottom_constraint.borrow().clone() else {
+                return;
+            };
+            unsafe {
+                let _: () = msg_send![&*constraint, setConstant: 0.0f64];
+            }
+            self.setNeedsLayout();
         }
     }
 );
@@ -192,6 +254,65 @@ impl WindowHost {
             f64::from(color[2]) / 255.0,
             1.0,
         )));
+        self.update_debug_label();
+    }
+
+    fn update_debug_label(&self) {
+        let Some(label) = self.ivars().debug_label.borrow().clone() else {
+            return;
+        };
+        let bounds = self.bounds();
+        let safe = self.safeAreaInsets();
+        let w = (bounds.size.width - 16.0).max(120.0);
+        let y = (bounds.size.height - safe.bottom - 30.0).max(safe.top + 4.0);
+        label.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(w, 28.0)));
+        let wv = &self.ivars().webview;
+        let wv_frame: NSRect = unsafe { msg_send![&**wv, frame] };
+        let wv_hidden: bool = unsafe { msg_send![&**wv, isHidden] };
+        let wv_alpha: f64 = unsafe { msg_send![&**wv, alpha] };
+        let color = self.ivars().color.get();
+        let ios_version = AnyClass::get(c"UIDevice")
+            .and_then(|cls| -> Option<Retained<AnyObject>> {
+                unsafe { msg_send![cls, currentDevice] }
+            })
+            .and_then(|dev| -> Option<Retained<NSString>> {
+                unsafe { msg_send![&*dev, systemVersion] }
+            })
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let url_str = {
+            let responds: bool = unsafe { msg_send![&**wv, respondsToSelector: sel!(URL)] };
+            if responds {
+                let url_obj: Option<Retained<AnyObject>> = unsafe { msg_send![&**wv, URL] };
+                url_obj
+                    .and_then(|u| -> Option<Retained<NSString>> {
+                        unsafe { msg_send![&*u, absoluteString] }
+                    })
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "nil".to_string())
+            } else {
+                "n/a".to_string()
+            }
+        };
+        let text = format!(
+            "iOS {ios_version} | host={:.0}x{:.0} | wv=({:.0},{:.0},{:.0}x{:.0}) h={} a={:.1} | bg={},{},{} | {url_str}",
+            bounds.size.width,
+            bounds.size.height,
+            wv_frame.origin.x,
+            wv_frame.origin.y,
+            wv_frame.size.width,
+            wv_frame.size.height,
+            u8::from(wv_hidden),
+            wv_alpha,
+            color[0],
+            color[1],
+            color[2],
+        );
+        let ns_text = NSString::from_str(&text);
+        unsafe {
+            let _: () = msg_send![&*label, setText: &*ns_text];
+            let _: () = msg_send![self, bringSubviewToFront: &*label];
+        }
     }
 
     fn update_status_bar_style(&self) {
@@ -418,6 +539,10 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
     let mtm = webview.mtm();
     let allocated = WindowHost::alloc(mtm).set_ivars(WindowHostIvars {
         window,
+        webview: webview.retain(),
+        legacy_constraints: RefCell::new(Vec::new()),
+        legacy_bottom_constraint: RefCell::new(None),
+        debug_label: RefCell::new(None),
         snapshot: RefCell::new(None),
         wallpaper_token: Cell::new(0),
         color: Cell::new([0; 3]),
@@ -464,54 +589,126 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
     );
     webview.setAutoresizingMask(UIViewAutoresizing::empty());
     webview.setTranslatesAutoresizingMaskIntoConstraints(false);
-    // The guide rests at the bottom safe area when a docked keyboard is absent.
-    // Floating/undocked keyboards do not reserve the entire viewport.
-    let keyboard = host.keyboardLayoutGuide();
-    let keyboard_constraint = webview
-        .bottomAnchor()
-        .constraintEqualToAnchor(&keyboard.topAnchor());
-    let content_constraints = vec![
-        webview
-            .topAnchor()
-            .constraintEqualToAnchor(&content.topAnchor()),
-        webview
-            .leadingAnchor()
-            .constraintEqualToAnchor(&content.leadingAnchor()),
-        webview
-            .trailingAnchor()
-            .constraintEqualToAnchor(&content.trailingAnchor()),
-        keyboard_constraint.clone(),
-    ];
-    let allocated = KeyboardScrollView::alloc(mtm).set_ivars(KeyboardScrollViewIvars {
-        webview: webview.retain(),
-        content_constraints,
-        keyboard_constraint,
-        held_height: RefCell::new(None),
-    });
-    let keyboard_scroll: Retained<KeyboardScrollView> =
-        unsafe { msg_send![super(allocated), initWithFrame: host.bounds()] };
-    keyboard_scroll.setAutoresizingMask(
-        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
-    );
-    keyboard_scroll
-        .setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
-    keyboard_scroll.setAlwaysBounceVertical(true);
-    keyboard_scroll.setShowsVerticalScrollIndicator(false);
-    keyboard_scroll.setShowsHorizontalScrollIndicator(false);
-    keyboard_scroll.setScrollsToTop(false);
-    keyboard_scroll.setDelaysContentTouches(false);
-    keyboard_scroll
-        .panGestureRecognizer()
-        .setCancelsTouchesInView(false);
-    keyboard_scroll.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::Interactive);
-    unsafe {
+    if available!(ios = 16.0) {
+        // The guide rests at the bottom safe area when a docked keyboard is absent.
+        // Floating/undocked keyboards do not reserve the entire viewport.
+        let keyboard = host.keyboardLayoutGuide();
+        let keyboard_constraint = webview
+            .bottomAnchor()
+            .constraintEqualToAnchor(&keyboard.topAnchor());
+        let content_constraints = vec![
+            webview
+                .topAnchor()
+                .constraintEqualToAnchor(&content.topAnchor()),
+            webview
+                .leadingAnchor()
+                .constraintEqualToAnchor(&content.leadingAnchor()),
+            webview
+                .trailingAnchor()
+                .constraintEqualToAnchor(&content.trailingAnchor()),
+            keyboard_constraint.clone(),
+        ];
+        let allocated = KeyboardScrollView::alloc(mtm).set_ivars(KeyboardScrollViewIvars {
+            webview: webview.retain(),
+            content_constraints,
+            keyboard_constraint,
+            held_height: RefCell::new(None),
+        });
+        let keyboard_scroll: Retained<KeyboardScrollView> =
+            unsafe { msg_send![super(allocated), initWithFrame: host.bounds()] };
+        keyboard_scroll.setAutoresizingMask(
+            UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+        );
+        keyboard_scroll
+            .setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
+        keyboard_scroll.setAlwaysBounceVertical(true);
+        keyboard_scroll.setShowsVerticalScrollIndicator(false);
+        keyboard_scroll.setShowsHorizontalScrollIndicator(false);
+        keyboard_scroll.setScrollsToTop(false);
+        keyboard_scroll.setDelaysContentTouches(false);
         keyboard_scroll
             .panGestureRecognizer()
-            .addTarget_action(&keyboard_scroll, sel!(hostPanChanged:));
+            .setCancelsTouchesInView(false);
+        keyboard_scroll.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::Interactive);
+        unsafe {
+            keyboard_scroll
+                .panGestureRecognizer()
+                .addTarget_action(&keyboard_scroll, sel!(hostPanChanged:));
+        }
+        // The pan stays full-window; only the host's guides size the content viewport.
+        host.addSubview(&keyboard_scroll);
+        keyboard_scroll.addSubview(webview);
+    } else {
+        // iOS 15's UIKeyboardLayoutGuide + UIScrollView cross-ancestor constraints can collapse
+        // WKWebView to zero height on initial layout. Anchor WKWebView directly to the host's
+        // safe-area content guide and adjust the bottom constant via classic keyboard notifications.
+        let bottom_constraint = webview
+            .bottomAnchor()
+            .constraintEqualToAnchor(&content.bottomAnchor());
+        *host.ivars().legacy_bottom_constraint.borrow_mut() = Some(bottom_constraint.clone());
+        *host.ivars().legacy_constraints.borrow_mut() = vec![
+            webview
+                .topAnchor()
+                .constraintEqualToAnchor(&content.topAnchor()),
+            webview
+                .leadingAnchor()
+                .constraintEqualToAnchor(&content.leadingAnchor()),
+            webview
+                .trailingAnchor()
+                .constraintEqualToAnchor(&content.trailingAnchor()),
+            bottom_constraint,
+        ];
+        host.addSubview(webview);
+        if let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") {
+            let center: Retained<AnyObject> = unsafe { msg_send![nc_cls, defaultCenter] };
+            let change_name = NSString::from_str("UIKeyboardWillChangeFrameNotification");
+            let hide_name = NSString::from_str("UIKeyboardWillHideNotification");
+            unsafe {
+                let _: () = msg_send![
+                    &*center,
+                    addObserver: &*host,
+                    selector: sel!(ttKeyboardWillChangeFrame:),
+                    name: &*change_name,
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &*center,
+                    addObserver: &*host,
+                    selector: sel!(ttKeyboardWillHide:),
+                    name: &*hide_name,
+                    object: Option::<&AnyObject>::None
+                ];
+            }
+        }
+        if let Some(label_cls) = AnyClass::get(c"UILabel") {
+            let allocated: Allocated<UIView> = unsafe { msg_send![label_cls, alloc] };
+            let label: Retained<UIView> = unsafe {
+                msg_send![
+                    allocated,
+                    initWithFrame: NSRect::new(NSPoint::new(8.0, 52.0), NSSize::new(320.0, 28.0))
+                ]
+            };
+            label.setBackgroundColor(Some(&UIColor::colorWithRed_green_blue_alpha(
+                0.05, 0.05, 0.08, 0.88,
+            )));
+            let text_color = UIColor::colorWithRed_green_blue_alpha(0.65, 1.0, 0.65, 1.0);
+            unsafe {
+                let _: () = msg_send![&*label, setUserInteractionEnabled: false];
+                let _: () = msg_send![&*label, setTextColor: &*text_color];
+                let _: () = msg_send![&*label, setNumberOfLines: 2isize];
+                if let Some(font_cls) = AnyClass::get(c"UIFont") {
+                    let font: Option<Retained<AnyObject>> =
+                        msg_send![font_cls, monospacedSystemFontOfSize: 9.5f64, weight: 0.0f64];
+                    if let Some(font) = font {
+                        let _: () = msg_send![&*label, setFont: &*font];
+                    }
+                }
+            }
+            host.addSubview(&label);
+            *host.ivars().debug_label.borrow_mut() = Some(label);
+            host.update_debug_label();
+        }
     }
-    // The pan stays full-window; only the host's guides size the content viewport.
-    host.addSubview(&keyboard_scroll);
-    keyboard_scroll.addSubview(webview);
     MAIN_HOST.with(|slot| *slot.borrow_mut() = Some(host.clone()));
     host.update_status_bar_style();
     host.setNeedsLayout();
