@@ -88,6 +88,16 @@ test('script.js avoids top-level await to prevent Safari 15 cyclic module deadlo
     assert.match(initSource, /await waitForPageLoad\(\);/);
 });
 
+test('index.html installs valid inline boot diagnostics overlay above preloader', () => {
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'src/index.html'), 'utf8');
+    const match = html.match(/<script id="tt-boot-diag-script">([\s\S]*?)<\/script>/);
+    assert.ok(match, 'tt-boot-diag-script inline script should exist');
+    // Verify the inline script parses cleanly as classic JS (non-module).
+    new Function(match[1]);
+    assert.match(match[1], /window\.__TT_BOOT_LOG__\s*=/);
+    assert.match(match[1], /z-index:2147483647/);
+});
+
 test('iOS native Rust sources avoid static class references to iOS 18+/26+ Objective-C classes', () => {
     const files = [
         'src-tauri/crates/tauritavern/src/platform/ios_drawer_bar.rs',

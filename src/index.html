@@ -62,6 +62,230 @@
 
 <body class="no-blur">
     <div id="preloader"></div>
+    <script id="tt-boot-diag-script">
+        (function () {
+            var startedAt = Date.now();
+            var lines = [];
+            var hasError = false;
+            var finished = false;
+            var lastMsg = 'html-body';
+            var box = null;
+            var pre = null;
+            var origConsoleError = console.error;
+            var origConsoleWarn = console.warn;
+
+            function formatErr(err) {
+                if (!err) return String(err);
+                if (typeof err === 'string') return err;
+                var parts = [];
+                if (err.name || err.message) {
+                    parts.push((err.name ? err.name + ': ' : '') + (err.message || ''));
+                } else {
+                    try { parts.push(JSON.stringify(err)); } catch (e) { parts.push(String(err)); }
+                }
+                if (err.filename) {
+                    parts.push('  at ' + err.filename + ':' + (err.lineno || 0) + ':' + (err.colno || 0));
+                }
+                if (err.stack) {
+                    parts.push(String(err.stack));
+                }
+                if (err.cause) {
+                    parts.push('  cause: ' + formatErr(err.cause));
+                }
+                return parts.join('\n');
+            }
+
+            function ensureBox() {
+                if (box) return box;
+                var parent = document.body || document.documentElement;
+                if (!parent) return null;
+                box = document.createElement('div');
+                box.id = 'tt-boot-diag';
+                box.style.cssText = 'position:fixed;left:8px;right:8px;top:48px;top:max(48px,env(safe-area-inset-top,48px));max-height:76vh;z-index:2147483647;background:rgba(12,12,16,0.94);color:#d7f9c9;border:1px solid #4a5568;border-radius:10px;padding:8px 10px;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;font:11px/1.35 ui-monospace,Menlo,monospace;-webkit-user-select:text;user-select:text;';
+
+                var header = document.createElement('div');
+                header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto;';
+
+                var title = document.createElement('strong');
+                title.textContent = 'TauriTavern iOS 15 Boot Log';
+                title.style.cssText = 'font-size:12px;color:#fff;';
+
+                var btns = document.createElement('div');
+                btns.style.cssText = 'display:flex;gap:6px;';
+
+                var copyBtn = document.createElement('button');
+                copyBtn.type = 'button';
+                copyBtn.textContent = 'Copy';
+                copyBtn.style.cssText = 'font:11px/1.2 -apple-system,sans-serif;padding:4px 8px;border-radius:6px;border:1px solid #666;background:#2a2a30;color:#fff;';
+                copyBtn.onclick = function () {
+                    var text = lines.join('\n');
+                    var doneCopy = function () { copyBtn.textContent = 'Copied!'; };
+                    try {
+                        if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+                            window.__TAURI__.core.invoke('plugin:clipboard-manager|write_text', { text: text }).then(doneCopy, function () {});
+                        }
+                    } catch (e) {}
+                    try {
+                        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                            navigator.clipboard.writeText(text).then(doneCopy, function () {});
+                            return;
+                        }
+                    } catch (e) {}
+                    try {
+                        var ta = document.createElement('textarea');
+                        ta.value = text;
+                        ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+                        document.body.appendChild(ta);
+                        ta.focus();
+                        ta.select();
+                        document.execCommand('copy');
+                        ta.remove();
+                        doneCopy();
+                    } catch (e) {}
+                };
+
+                var hideBtn = document.createElement('button');
+                hideBtn.type = 'button';
+                hideBtn.textContent = 'Hide';
+                hideBtn.style.cssText = 'font:11px/1.2 -apple-system,sans-serif;padding:4px 8px;border-radius:6px;border:1px solid #666;background:#2a2a30;color:#fff;';
+                hideBtn.onclick = function () {
+                    if (box) box.style.display = 'none';
+                };
+
+                btns.appendChild(copyBtn);
+                btns.appendChild(hideBtn);
+                header.appendChild(title);
+                header.appendChild(btns);
+
+                pre = document.createElement('pre');
+                pre.id = 'tt-boot-diag-pre';
+                pre.style.cssText = 'margin:0;padding:6px;background:rgba(255,255,255,0.05);border-radius:6px;overflow:auto;white-space:pre-wrap;word-break:break-word;flex:1 1 auto;max-height:64vh;';
+
+                box.appendChild(header);
+                box.appendChild(pre);
+                parent.appendChild(box);
+                return box;
+            }
+
+            function render() {
+                var el = ensureBox();
+                if (!el || !pre) return;
+                if (hasError) {
+                    el.style.display = 'flex';
+                    el.style.borderColor = '#f87171';
+                }
+                pre.textContent = lines.join('\n');
+                pre.scrollTop = pre.scrollHeight;
+            }
+
+            function appendLine(level, msg) {
+                var dt = Date.now() - startedAt;
+                var prefix = '[+' + dt + 'ms][' + level + '] ';
+                lastMsg = String(msg);
+                lines.push(prefix + lastMsg);
+                if (lines.length > 160) {
+                    lines.splice(0, lines.length - 160);
+                }
+                render();
+            }
+
+            var api = {
+                log: function (msg) {
+                    appendLine('INFO', msg);
+                },
+                warn: function (msg) {
+                    appendLine('WARN', msg);
+                },
+                error: function (label, err) {
+                    hasError = true;
+                    appendLine('ERR', label + ': ' + formatErr(err));
+                },
+                done: function () {
+                    if (finished) return;
+                    finished = true;
+                    console.error = origConsoleError;
+                    console.warn = origConsoleWarn;
+                    appendLine('INFO', 'boot complete (auto-hiding overlay)');
+                    if (!hasError) {
+                        setTimeout(function () {
+                            if (box && !hasError) {
+                                box.style.display = 'none';
+                            }
+                        }, 800);
+                    }
+                },
+                getLines: function () {
+                    return lines.slice();
+                }
+            };
+
+            window.__TT_BOOT_LOG__ = api;
+            api.log('UA=' + (navigator.userAgent || 'unknown'));
+            api.log('href=' + String(location.href) + ' readyState=' + document.readyState + ' __TAURI__=' + (typeof window.__TAURI__));
+
+            window.addEventListener('error', function (event) {
+                if (event && event.target && event.target !== window) {
+                    var t = event.target;
+                    var url = t.src || t.href || '(no src/href)';
+                    api.error('resource-error', (t.tagName || 'EL') + ' failed: ' + url);
+                    return;
+                }
+                api.error('window.onerror', (event && (event.error || event.message)) || event);
+            }, true);
+
+            window.addEventListener('unhandledrejection', function (event) {
+                api.error('unhandledrejection', event ? event.reason : 'unknown');
+            });
+
+            document.addEventListener('DOMContentLoaded', function () {
+                api.log('event: DOMContentLoaded (readyState=' + document.readyState + ')');
+            });
+
+            window.addEventListener('load', function () {
+                api.log('event: window.load (readyState=' + document.readyState + ')');
+            });
+
+            console.error = function () {
+                if (!finished) {
+                    try {
+                        var msg = Array.prototype.slice.call(arguments).map(function (a) {
+                            return a instanceof Error ? formatErr(a) : (typeof a === 'object' ? (function () { try { return JSON.stringify(a); } catch (e) { return String(a); } })() : String(a));
+                        }).join(' ');
+                        appendLine('C.ERR', msg.slice(0, 600));
+                    } catch (e) {}
+                }
+                return origConsoleError.apply(console, arguments);
+            };
+
+            console.warn = function () {
+                if (!finished) {
+                    try {
+                        var msg = Array.prototype.slice.call(arguments).map(function (a) {
+                            return a instanceof Error ? formatErr(a) : String(a);
+                        }).join(' ');
+                        appendLine('C.WRN', msg.slice(0, 400));
+                    } catch (e) {}
+                }
+                return origConsoleWarn.apply(console, arguments);
+            };
+
+            [3000, 6000, 10000, 16000, 30000].forEach(function (ms) {
+                setTimeout(function () {
+                    if (finished) return;
+                    var preEl = document.getElementById('preloader');
+                    api.warn(
+                        'heartbeat@' + (ms / 1000) + 's'
+                        + ' readyState=' + document.readyState
+                        + ' preloader=' + Boolean(preEl)
+                        + ' jQuery=' + (typeof window.jQuery)
+                        + ' mainReady=' + Boolean(window.__TAURITAVERN_MAIN_READY__)
+                        + ' stage=' + String(window.__TAURITAVERN_STARTUP_STAGE__ || 'none')
+                        + ' last=' + lastMsg.slice(0, 80)
+                    );
+                }, ms);
+            });
+        })();
+    </script>
     <div id="bg1"></div>
     <div id="character_context_menu" style="display: none;">
         <ul>

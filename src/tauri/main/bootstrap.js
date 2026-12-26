@@ -381,6 +381,10 @@ export function bootstrapTauriMain() {
     const runAfterTauriReady = (callback) => {
         void readyPromise.then(callback, () => {});
     };
+    void readyPromise.then(
+        () => globalThis.__TT_BOOT_LOG__?.log?.('tauri-main: readyPromise resolved'),
+        (error) => globalThis.__TT_BOOT_LOG__?.error?.('tauri-main: readyPromise rejected', error),
+    );
     window.__TAURITAVERN_MAIN_READY__ = readyPromise;
     window.__TAURITAVERN__.ready = readyPromise;
 

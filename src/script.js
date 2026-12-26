@@ -465,6 +465,7 @@ export {
 
 // Page load completion is awaited in init.js before importing script.js to avoid
 // the Safari 15 WebKit top-level await deadlock in cyclic ES module graphs.
+globalThis.__TT_BOOT_LOG__?.log?.('script.js: top-level body running');
 
 // Configure toast library:
 toastr.options = {
@@ -1155,6 +1156,7 @@ async function firstLoadInit() {
     const setStage = (stage, message) => {
         globalThis.__TAURITAVERN_STARTUP_STAGE__ = stage;
         startupStatus.setText(message);
+        globalThis.__TT_BOOT_LOG__?.log?.(`stage[${stage}]: ${message}`);
         perfMark(`tt:startup:${stage}`);
     };
 
@@ -1163,12 +1165,16 @@ async function firstLoadInit() {
     perfMark('tt:startup:start');
 
     try {
+        globalThis.__TT_BOOT_LOG__?.log?.('firstLoadInit: initLocales start');
         await initLocales();
+        globalThis.__TT_BOOT_LOG__?.log?.('firstLoadInit: initLocales done');
         setStage('shell', t`Starting: rendering the interface… (extensions load later)`);
         removePreloader();
+        globalThis.__TT_BOOT_LOG__?.log?.('firstLoadInit: preloader removed; settleSafeModePrompt(1)');
         // Settings and user styles load only once the safe mode prompt is settled. An offer is
         // answered before startup waits on a paint or the backend, a report after the rescue.
         await settleSafeModePrompt();
+        globalThis.__TT_BOOT_LOG__?.log?.('firstLoadInit: settleSafeModePrompt(1) done; nextPaint');
         await nextPaint();
 
         registerPromptManagerMigration();
@@ -1184,6 +1190,7 @@ async function firstLoadInit() {
         // Ensure bridge/interceptors are installed before first /api/* calls.
         setStage('core', t`Starting: connecting to the backend…`);
         await window.__TAURITAVERN_MAIN_READY__;
+        globalThis.__TT_BOOT_LOG__?.log?.('firstLoadInit: __TAURITAVERN_MAIN_READY__ resolved');
         await settleSafeModePrompt();
         await loadUserStylesheet();
         const tauriTavernSettings = await getTauriTavernSettings();
@@ -1326,6 +1333,8 @@ async function firstLoadInit() {
         await eventSource.emit(event_types.APP_INITIALIZED);
         await fixViewport();
         await eventSource.emit(event_types.APP_READY);
+        globalThis.__TT_BOOT_LOG__?.log?.('firstLoadInit: APP_READY emitted');
+        globalThis.__TT_BOOT_LOG__?.done?.();
 
         startupStatus.remove();
         perfMark('tt:startup:ready');
@@ -1353,6 +1362,7 @@ async function firstLoadInit() {
         })();
 
     } catch (error) {
+        globalThis.__TT_BOOT_LOG__?.error?.('firstLoadInit', error);
         showStartupFailure(error);
         throw error;
     } finally {
@@ -13075,6 +13085,7 @@ function initCharacterSearch() {
 
 // MARK: DOM Handlers Start
 jQuery(async function () {
+    globalThis.__TT_BOOT_LOG__?.log?.('script.js: jQuery ready callback entered');
     let firstLoadInitStarted = false;
     try {
     setTimeout(function () {
@@ -14370,6 +14381,7 @@ jQuery(async function () {
 
     // Added here to prevent execution before script.js is loaded and get rid of quirky timeouts
     firstLoadInitStarted = true;
+    globalThis.__TT_BOOT_LOG__?.log?.('script.js: calling firstLoadInit()');
     await firstLoadInit();
     initializeShareTargetImport({
         importFromExternalUrl,
@@ -14384,6 +14396,7 @@ jQuery(async function () {
         }
     });
     } catch (error) {
+        globalThis.__TT_BOOT_LOG__?.error?.('script.js ready handler', error);
         if (!firstLoadInitStarted) {
             showStartupFailure(error);
         }

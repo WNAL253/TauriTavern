@@ -51,6 +51,7 @@ export function createStartupStatusOverlay() {
  * @param {unknown} error
  */
 export function showStartupFailure(error) {
+    globalThis.__TT_BOOT_LOG__?.error?.('showStartupFailure', error);
     const stage = globalThis.__TAURITAVERN_STARTUP_STAGE__;
     const details = [extractErrorText(error), stage && `Stage: ${stage}`, /** @type {any} */ (error)?.stack]
         .filter(Boolean).join('\n');
