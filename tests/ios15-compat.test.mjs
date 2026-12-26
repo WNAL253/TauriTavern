@@ -120,3 +120,13 @@ test('iOS native Rust sources avoid static class references to iOS 18+/26+ Objec
         }
     }
 });
+
+test('ios_window_layout.rs bypasses UIKeyboardLayoutGuide and KeyboardScrollView on iOS 15', () => {
+    const content = fs.readFileSync(
+        path.join(REPO_ROOT, 'src-tauri/crates/tauritavern/src/platform/ios_window_layout.rs'),
+        'utf8',
+    );
+    assert.match(content, /if available!\(ios = 16\.0\)/);
+    assert.match(content, /UIKeyboardWillChangeFrameNotification/);
+    assert.match(content, /host\.addSubview\(webview\)/);
+});

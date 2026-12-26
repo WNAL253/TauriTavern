@@ -106,9 +106,7 @@ define_class!(
             let safe_bottom_y = self.bounds().size.height - self.safeAreaInsets().bottom;
             let max_overlap = (self.bounds().size.height * 0.7).max(0.0);
             let overlap = (safe_bottom_y - local_rect.origin.y).clamp(0.0, max_overlap);
-            unsafe {
-                let _: () = msg_send![&*constraint, setConstant: -overlap];
-            }
+            constraint.setConstant(-overlap);
             self.setNeedsLayout();
         }
 
@@ -117,9 +115,7 @@ define_class!(
             let Some(constraint) = self.ivars().legacy_bottom_constraint.borrow().clone() else {
                 return;
             };
-            unsafe {
-                let _: () = msg_send![&*constraint, setConstant: 0.0f64];
-            }
+            constraint.setConstant(0.0);
             self.setNeedsLayout();
         }
     }
@@ -262,14 +258,20 @@ impl WindowHost {
             return;
         };
         let bounds = self.bounds();
+        let wv = &self.ivars().webview;
+        let wv_frame = wv.frame();
+        let wv_hidden = wv.isHidden();
+        let wv_collapsed = wv_hidden || wv_frame.size.width < 10.0 || wv_frame.size.height < 10.0;
+        if !wv_collapsed {
+            label.setHidden(true);
+            return;
+        }
+        label.setHidden(false);
         let safe = self.safeAreaInsets();
         let w = (bounds.size.width - 16.0).max(120.0);
         let y = (bounds.size.height - safe.bottom - 30.0).max(safe.top + 4.0);
         label.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(w, 28.0)));
-        let wv = &self.ivars().webview;
-        let wv_frame: NSRect = unsafe { msg_send![&**wv, frame] };
-        let wv_hidden: bool = unsafe { msg_send![&**wv, isHidden] };
-        let wv_alpha: f64 = unsafe { msg_send![&**wv, alpha] };
+        let wv_alpha = wv.alpha();
         let color = self.ivars().color.get();
         let ios_version = AnyClass::get(c"UIDevice")
             .and_then(|cls| -> Option<Retained<AnyObject>> {
@@ -311,8 +313,8 @@ impl WindowHost {
         let ns_text = NSString::from_str(&text);
         unsafe {
             let _: () = msg_send![&*label, setText: &*ns_text];
-            let _: () = msg_send![self, bringSubviewToFront: &*label];
         }
+        self.bringSubviewToFront(&label);
     }
 
     fn update_status_bar_style(&self) {
@@ -658,6 +660,8 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
                 .constraintEqualToAnchor(&content.trailingAnchor()),
             bottom_constraint,
         ];
+        let wv_scroll: Retained<UIScrollView> = unsafe { msg_send![webview, scrollView] };
+        wv_scroll.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::Interactive);
         host.addSubview(webview);
         if let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") {
             let center: Retained<AnyObject> = unsafe { msg_send![nc_cls, defaultCenter] };
@@ -691,9 +695,10 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
             label.setBackgroundColor(Some(&UIColor::colorWithRed_green_blue_alpha(
                 0.05, 0.05, 0.08, 0.88,
             )));
+            label.setUserInteractionEnabled(false);
+            label.setHidden(true);
             let text_color = UIColor::colorWithRed_green_blue_alpha(0.65, 1.0, 0.65, 1.0);
             unsafe {
-                let _: () = msg_send![&*label, setUserInteractionEnabled: false];
                 let _: () = msg_send![&*label, setTextColor: &*text_color];
                 let _: () = msg_send![&*label, setNumberOfLines: 2isize];
                 if let Some(font_cls) = AnyClass::get(c"UIFont") {
