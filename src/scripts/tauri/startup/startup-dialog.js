@@ -10,6 +10,23 @@ const STYLE = `
         color: CanvasText;
         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     }
+    .fallback-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgb(0 0 0 / 0.55);
+    }
+    .fallback-backdrop dialog {
+        display: block;
+        position: static;
+        margin: 0;
+        max-height: 90vh;
+        overflow: auto;
+    }
     dialog::backdrop { background: rgb(0 0 0 / 0.55); }
     h2 { margin: 0 0 8px; font-size: 18px; }
     p { margin: 0 0 12px; white-space: pre-line; overflow-wrap: anywhere; }
@@ -48,15 +65,20 @@ export function openStartupDialog(id) {
     host.id = id;
     // Theme styles, inherited ones included, must not reach the dialog; keep this reset inline.
     host.style.all = 'initial';
+    host.style.position = 'fixed';
+    host.style.zIndex = '2147483647';
     const root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `<style>${STYLE}</style>
+        <div id="wrapper">
         <dialog role="alertdialog" tabindex="-1" aria-labelledby="title" aria-describedby="description">
             <h2 id="title"></h2>
             <p id="description"></p>
             <p id="error" role="alert" hidden></p>
             <pre hidden></pre>
             <div class="actions"></div>
-        </dialog>`;
+        </dialog>
+        </div>`;
+    const wrapper = root.getElementById('wrapper');
     const dialog = root.querySelector('dialog');
     const title = root.getElementById('title');
     const description = root.getElementById('description');
@@ -64,9 +86,21 @@ export function openStartupDialog(id) {
     const details = root.querySelector('pre');
     const actions = root.querySelector('.actions');
     const focusDefault = () => (actions.lastElementChild ?? dialog).focus();
+    const presentDialog = () => {
+        if (typeof dialog.showModal === 'function') {
+            try {
+                if (!dialog.open) dialog.showModal();
+                return;
+            } catch {
+                // Fall back to fixed overlay presentation when native showModal fails.
+            }
+        }
+        wrapper.className = 'fallback-backdrop';
+        dialog.setAttribute('open', '');
+    };
     const reopening = new AbortController();
     dialog.addEventListener('close', () => {
-        dialog.showModal();
+        presentDialog();
         focusDefault();
     }, { signal: reopening.signal });
     document.body.append(host);
@@ -97,7 +131,7 @@ export function openStartupDialog(id) {
                 return button;
             });
             actions.replaceChildren(...buttons);
-            if (!dialog.open) dialog.showModal();
+            presentDialog();
             focusDefault();
             return buttons;
         },

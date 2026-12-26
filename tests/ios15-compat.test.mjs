@@ -70,6 +70,24 @@ test('drawer-bar.js guards :modal and checkVisibility for iOS 15 WebKit', () => 
     assert.match(source, /typeof element\.checkVisibility === 'function'/);
 });
 
+test('script.js avoids top-level await to prevent Safari 15 cyclic module deadlock', () => {
+    const scriptSource = fs.readFileSync(path.join(REPO_ROOT, 'src/script.js'), 'utf8');
+    const lines = scriptSource.split(/\r?\n/);
+    let depth = 0;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (depth === 0 && /(?:^|\s)await\b/.test(line) && !/^\s*(\/\/|\*|async\b)/.test(line)) {
+            assert.fail(`Unexpected top-level await in src/script.js:${i + 1}: ${line.trim()}`);
+        }
+        for (const ch of line) {
+            if (ch === '{') depth++;
+            else if (ch === '}') depth = Math.max(0, depth - 1);
+        }
+    }
+    const initSource = fs.readFileSync(path.join(REPO_ROOT, 'src/init.js'), 'utf8');
+    assert.match(initSource, /await waitForPageLoad\(\);/);
+});
+
 test('iOS native Rust sources avoid static class references to iOS 18+/26+ Objective-C classes', () => {
     const files = [
         'src-tauri/crates/tauritavern/src/platform/ios_drawer_bar.rs',

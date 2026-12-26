@@ -463,16 +463,8 @@ export {
     getMaxPromptTokens as getMaxContextSize,
 };
 
-/**
- * Wait for page to load before continuing the app initialization.
- */
-await new Promise((resolve) => {
-    if (document.readyState === 'complete') {
-        resolve();
-    } else {
-        window.addEventListener('load', resolve);
-    }
-});
+// Page load completion is awaited in init.js before importing script.js to avoid
+// the Safari 15 WebKit top-level await deadlock in cyclic ES module graphs.
 
 // Configure toast library:
 toastr.options = {
@@ -13083,6 +13075,8 @@ function initCharacterSearch() {
 
 // MARK: DOM Handlers Start
 jQuery(async function () {
+    let firstLoadInitStarted = false;
+    try {
     setTimeout(function () {
         $('#groupControlsToggle').trigger('click');
         $('#groupCurrentMemberListToggle .inline-drawer-icon').trigger('click');
@@ -14375,6 +14369,7 @@ jQuery(async function () {
     });
 
     // Added here to prevent execution before script.js is loaded and get rid of quirky timeouts
+    firstLoadInitStarted = true;
     await firstLoadInit();
     initializeShareTargetImport({
         importFromExternalUrl,
@@ -14388,4 +14383,10 @@ jQuery(async function () {
             e.returnValue = true;
         }
     });
+    } catch (error) {
+        if (!firstLoadInitStarted) {
+            showStartupFailure(error);
+        }
+        throw error;
+    }
 });

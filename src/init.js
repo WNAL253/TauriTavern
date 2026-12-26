@@ -80,6 +80,43 @@ async function importWithRetry(specifier, retries = 8, delay = 500) {
     }
 }
 
+function waitForPageLoad() {
+    return new Promise((resolve) => {
+        if (document.readyState === 'complete') {
+            resolve();
+        } else {
+            window.addEventListener('load', resolve, { once: true });
+        }
+    });
+}
+
+function showFallbackStartupError(error) {
+    try {
+        const id = 'tt-startup-fallback-error';
+        if (document.getElementById(id)) {
+            return;
+        }
+        const preloader = document.getElementById('preloader');
+        if (preloader) {
+            preloader.style.display = 'none';
+        }
+        const box = document.createElement('div');
+        box.id = id;
+        box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#171717;color:#f5f5f5;padding:24px 16px;overflow:auto;font:14px/1.5 -apple-system,system-ui,sans-serif;-webkit-user-select:text;user-select:text;';
+        const message = error instanceof Error ? `${error.name}: ${error.message}\n\n${error.stack || ''}` : String(error);
+        const heading = document.createElement('h2');
+        heading.textContent = 'TauriTavern Startup Error';
+        heading.style.cssText = 'margin:0 0 12px;font-size:18px;color:#ff7b72;';
+        const pre = document.createElement('pre');
+        pre.textContent = message;
+        pre.style.cssText = 'white-space:pre-wrap;word-break:break-word;background:#242425;padding:12px;border-radius:8px;font:12px/1.4 ui-monospace,Menlo,monospace;';
+        box.append(heading, pre);
+        (document.body || document.documentElement).appendChild(box);
+    } catch {
+        // Ignore fallback rendering errors.
+    }
+}
+
 async function initializeApplication() {
     if (PERF_ENABLED) {
         safePerfMark('tt:init:start');
@@ -112,6 +149,7 @@ async function initializeApplication() {
         if (PERF_ENABLED) {
             safePerfMark('tt:init:import:app:start');
         }
+        await waitForPageLoad();
         await importWithRetry('./script.js');
         if (PERF_ENABLED) {
             safePerfMark('tt:init:import:app:end');
@@ -120,7 +158,8 @@ async function initializeApplication() {
     } catch (error) {
         // Loading the dialog must not delay or replace the startup error.
         void importWithRetry('./scripts/tauri/startup/startup-status-overlay.js')
-            .then(({ showStartupFailure }) => showStartupFailure(error));
+            .then(({ showStartupFailure }) => showStartupFailure(error))
+            .catch(() => showFallbackStartupError(error));
         throw error;
     } finally {
         if (PERF_ENABLED) {
