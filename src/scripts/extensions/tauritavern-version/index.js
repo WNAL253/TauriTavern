@@ -453,7 +453,9 @@ async function runStartupUpdateCheck() {
         try {
             result = await checkForUpdate(await getEffectiveUpdateChannel());
         } catch (error) {
-            if (tripGitHubRateLimitIfNeeded(error)) {
+            const normalized = stripCommandErrorPrefixes(extractErrorText(error));
+            if (isGitHubRateLimitMessage(normalized)) {
+                console.warn('Startup update check skipped due to GitHub rate limit.');
                 return;
             }
 

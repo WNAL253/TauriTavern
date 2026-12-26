@@ -559,6 +559,13 @@ function showBackendErrorToast(payload) {
         return;
     }
 
+    // Background extension version checks fail frequently behind proxied/restricted networks;
+    // avoid spamming blocking red toasts when listing extensions or starting up.
+    if (/^Failed to get extension version\b/i.test(message)) {
+        console.warn('[TauriTavern] Suppressed background extension version toast:', message);
+        return;
+    }
+
     toastr.error(message, t`Backend Error`, {
         timeOut: 10000,
         extendedTimeOut: 15000,
