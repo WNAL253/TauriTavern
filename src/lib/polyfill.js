@@ -585,7 +585,7 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
             try {
                 return new BaseRegExp(wrapped, lbFlags);
             } catch (err) {
-                if (err instanceof SyntaxError && (innerSource.includes('(?<=') || innerSource.includes('(?<!'))) {
+                if (err && err.name === 'SyntaxError' && (innerSource.includes('(?<=') || innerSource.includes('(?<!'))) {
                     return new PatchedRegExp(wrapped, lbFlags);
                 }
                 throw err;
@@ -723,7 +723,7 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
             try {
                 return new BaseRegExp(source, resolvedFlags);
             } catch (err) {
-                if (!(err instanceof SyntaxError)) {
+                if (!err || err.name !== 'SyntaxError') {
                     throw err;
                 }
                 // Fallback for Safari 17 `/v` (unicodeSets) flag on Safari 15.

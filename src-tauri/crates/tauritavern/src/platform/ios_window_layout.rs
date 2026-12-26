@@ -10,11 +10,11 @@ use objc2::{
 };
 use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_ui_kit::{
-    NSLayoutConstraint, UIColor, UIGestureRecognizer, UIGestureRecognizerDelegate,
-    UIGestureRecognizerState, UIImage, UIImageView, UILayoutGuide, UILayoutPriorityDefaultHigh,
-    UIPanGestureRecognizer, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior,
-    UIScrollViewKeyboardDismissMode, UIStatusBarStyle, UIView, UIViewAutoresizing,
-    UIViewLayoutRegionAdaptivityAxis,
+    NSLayoutConstraint, UIColor, UIEdgeInsetsZero, UIGestureRecognizer,
+    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIImage, UIImageView, UILayoutGuide,
+    UILayoutPriorityDefaultHigh, UIPanGestureRecognizer, UIScrollView,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewKeyboardDismissMode, UIStatusBarStyle,
+    UIView, UIViewAutoresizing, UIViewLayoutRegionAdaptivityAxis,
 };
 use tauri::{AppHandle, WebviewWindow};
 use tt_adapter_media::window_backdrop::{BackdropStrip, StripEdge};
@@ -26,11 +26,18 @@ use super::ios_drawer_bar::{BarItem, NativeDrawerBar, SystemBar, resolve_items};
 use super::window_layout::WallpaperRenderTarget;
 use tt_domain::errors::DomainError;
 
+static KVO_SCROLL_MARKER: u8 = 0;
+
+fn kvo_scroll_context() -> *mut std::ffi::c_void {
+    (&raw const KVO_SCROLL_MARKER) as *mut std::ffi::c_void
+}
+
 struct WindowHostIvars {
     window: WebviewWindow,
     webview: Retained<UIView>,
     legacy_constraints: RefCell<Vec<Retained<NSLayoutConstraint>>>,
     legacy_bottom_constraint: RefCell<Option<Retained<NSLayoutConstraint>>>,
+    resetting_scroll: Cell<bool>,
     debug_label: RefCell<Option<Retained<UIView>>>,
     snapshot: RefCell<Option<WindowSnapshot>>,
     wallpaper_token: Cell<u64>,
@@ -79,8 +86,34 @@ define_class!(
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
             unsafe { let _: () = msg_send![super(self), layoutSubviews]; }
+            if self.ivars().legacy_bottom_constraint.borrow().is_some() {
+                self.reset_webview_scroll();
+            }
             self.publish_window();
             self.update_debug_label();
+        }
+
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value_for_key_path(
+            &self,
+            key_path: Option<&NSString>,
+            object: Option<&AnyObject>,
+            change: Option<&AnyObject>,
+            context: *mut std::ffi::c_void,
+        ) {
+            if context == kvo_scroll_context() {
+                self.reset_webview_scroll();
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![
+                    super(self),
+                    observeValueForKeyPath: key_path,
+                    ofObject: object,
+                    change: change,
+                    context: context
+                ];
+            }
         }
 
         #[unsafe(method(ttKeyboardWillChangeFrame:))]
@@ -108,6 +141,8 @@ define_class!(
             let overlap = (safe_bottom_y - local_rect.origin.y).clamp(0.0, max_overlap);
             constraint.setConstant(-overlap);
             self.setNeedsLayout();
+            self.layoutIfNeeded();
+            self.reset_webview_scroll();
         }
 
         #[unsafe(method(ttKeyboardWillHide:))]
@@ -117,6 +152,13 @@ define_class!(
             };
             constraint.setConstant(0.0);
             self.setNeedsLayout();
+            self.layoutIfNeeded();
+            self.reset_webview_scroll();
+        }
+
+        #[unsafe(method(ttKeyboardDidUpdate:))]
+        fn tt_keyboard_did_update(&self, _notification: &AnyObject) {
+            self.reset_webview_scroll();
         }
     }
 );
@@ -242,6 +284,36 @@ thread_local! {
 }
 
 impl WindowHost {
+    /// On iOS 15, WKWebView receives keyboard notifications before WindowHost and applies its own
+    /// scrollView contentInset / contentOffset shift on top of our bottom-constraint resize,
+    /// producing a double upward shift. Keep the root WKScrollView anchored at (0, 0) with zero insets.
+    fn reset_webview_scroll(&self) {
+        if self.ivars().resetting_scroll.get() {
+            return;
+        }
+        self.ivars().resetting_scroll.set(true);
+        let wv_scroll: Retained<UIScrollView> =
+            unsafe { msg_send![&*self.ivars().webview, scrollView] };
+        let inset = wv_scroll.contentInset();
+        if inset.top.abs() > 0.5
+            || inset.bottom.abs() > 0.5
+            || inset.left.abs() > 0.5
+            || inset.right.abs() > 0.5
+        {
+            let zero_insets = unsafe { UIEdgeInsetsZero };
+            wv_scroll.setContentInsetAdjustmentBehavior(
+                UIScrollViewContentInsetAdjustmentBehavior::Never,
+            );
+            wv_scroll.setContentInset(zero_insets);
+            wv_scroll.setScrollIndicatorInsets(zero_insets);
+        }
+        let offset = wv_scroll.contentOffset();
+        if offset.x.abs() > 0.5 || offset.y.abs() > 0.5 {
+            wv_scroll.setContentOffset_animated(NSPoint::new(0.0, 0.0), false);
+        }
+        self.ivars().resetting_scroll.set(false);
+    }
+
     fn set_color(&self, color: [u8; 3]) {
         self.ivars().color.set(color);
         self.setBackgroundColor(Some(&UIColor::colorWithRed_green_blue_alpha(
@@ -544,6 +616,7 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
         webview: webview.retain(),
         legacy_constraints: RefCell::new(Vec::new()),
         legacy_bottom_constraint: RefCell::new(None),
+        resetting_scroll: Cell::new(false),
         debug_label: RefCell::new(None),
         snapshot: RefCell::new(None),
         wallpaper_token: Cell::new(0),
@@ -662,11 +735,36 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
         ];
         let wv_scroll: Retained<UIScrollView> = unsafe { msg_send![webview, scrollView] };
         wv_scroll.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::Interactive);
+        // Observe WKScrollView contentOffset & contentInset to immediately cancel WebKit's
+        // built-in keyboard scroll/inset shift on iOS 15 (since legacy_bottom_constraint already
+        // shrinks WKWebView above the keyboard).
+        let key_offset = NSString::from_str("contentOffset");
+        let key_inset = NSString::from_str("contentInset");
+        let kvo_options: usize = 0;
+        unsafe {
+            let _: () = msg_send![
+                &*wv_scroll,
+                addObserver: &*host,
+                forKeyPath: &*key_offset,
+                options: kvo_options,
+                context: kvo_scroll_context()
+            ];
+            let _: () = msg_send![
+                &*wv_scroll,
+                addObserver: &*host,
+                forKeyPath: &*key_inset,
+                options: kvo_options,
+                context: kvo_scroll_context()
+            ];
+        }
         host.addSubview(webview);
         if let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") {
             let center: Retained<AnyObject> = unsafe { msg_send![nc_cls, defaultCenter] };
             let change_name = NSString::from_str("UIKeyboardWillChangeFrameNotification");
             let hide_name = NSString::from_str("UIKeyboardWillHideNotification");
+            let did_show_name = NSString::from_str("UIKeyboardDidShowNotification");
+            let did_change_name = NSString::from_str("UIKeyboardDidChangeFrameNotification");
+            let did_hide_name = NSString::from_str("UIKeyboardDidHideNotification");
             unsafe {
                 let _: () = msg_send![
                     &*center,
@@ -680,6 +778,27 @@ pub unsafe fn install(webview: &UIView, window: WebviewWindow) {
                     addObserver: &*host,
                     selector: sel!(ttKeyboardWillHide:),
                     name: &*hide_name,
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &*center,
+                    addObserver: &*host,
+                    selector: sel!(ttKeyboardDidUpdate:),
+                    name: &*did_show_name,
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &*center,
+                    addObserver: &*host,
+                    selector: sel!(ttKeyboardDidUpdate:),
+                    name: &*did_change_name,
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &*center,
+                    addObserver: &*host,
+                    selector: sel!(ttKeyboardDidUpdate:),
+                    name: &*did_hide_name,
                     object: Option::<&AnyObject>::None
                 ];
             }
