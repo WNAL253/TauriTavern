@@ -779,7 +779,12 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
         return PatchedRegExp;
     }
 
-    // Expose factory for unit testing on modern Node.js runtimes.
+    // Expose factory and native RegExp for unit testing and diagnostics.
+    Object.defineProperty(globalThis, '__TT_NATIVE_REGEXP__', {
+        value: NativeRegExp,
+        configurable: true,
+        writable: true,
+    });
     Object.defineProperty(globalThis, '__TT_CREATE_LOOKBEHIND_REGEXP__', {
         value: createLookbehindRegExpConstructor,
         configurable: true,

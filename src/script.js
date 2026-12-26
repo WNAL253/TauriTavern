@@ -2692,7 +2692,42 @@ function finishMessageFormatting(input, mes = input?.text) {
 
         mes = mes.replaceAll('\\begin{align*}', '$$');
         mes = mes.replaceAll('\\end{align*}', '$$');
-        mes = converter.makeHtml(mes);
+        try {
+            mes = converter.makeHtml(mes);
+        } catch (err) {
+            try {
+                const NativeRE = globalThis.__TT_NATIVE_REGEXP__;
+                const rawStr = String(mes ?? '');
+                const probeMatch = /¨(K|G)(\d+)\1/.test('¨K7K');
+                const extNames = typeof converter?.getAllExtensions === 'function'
+                    ? converter.getAllExtensions()
+                    : null;
+                const diag = {
+                    errName: err?.name,
+                    errMsg: err?.message,
+                    errStack: err?.stack,
+                    regExpName: RegExp.name,
+                    probeMatch,
+                    re1: RegExp.$1,
+                    re2: RegExp.$2,
+                    native1: NativeRE ? NativeRE.$1 : 'N/A',
+                    native2: NativeRE ? NativeRE.$2 : 'N/A',
+                    mesLen: rawStr.length,
+                    hasTrema: rawStr.includes('¨'),
+                    fenceCount: (rawStr.match(/```|~~~/g) || []).length,
+                    preCount: (rawStr.match(/<pre\b/gi) || []).length,
+                    codeCount: (rawStr.match(/<code\b/gi) || []).length,
+                    styleCount: (rawStr.match(/<style\b/gi) || []).length,
+                    divCount: (rawStr.match(/<div\b/gi) || []).length,
+                    langExtCount: extNames?.language?.length ?? 0,
+                    outExtCount: extNames?.output?.length ?? 0,
+                    head: rawStr.slice(0, 260),
+                    tail: rawStr.length > 260 ? rawStr.slice(-260) : '',
+                };
+                console.error('[TT-DIAG showdown.makeHtml failed]', diag);
+            } catch { /* ignore */ }
+            throw err;
+        }
 
         mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
             // Firefox creates extra newlines from <br>s in code blocks, so we replace them before converting newlines to <br>s.
