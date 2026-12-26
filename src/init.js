@@ -55,22 +55,6 @@ function safePerfMeasure(name, startMark, endMark) {
     }
 }
 
-function bootLog(message) {
-    try {
-        globalThis.__TT_BOOT_LOG__?.log?.(message);
-    } catch {
-        // Ignore diagnostic logging failures.
-    }
-}
-
-function bootError(label, error) {
-    try {
-        globalThis.__TT_BOOT_LOG__?.error?.(label, error);
-    } catch {
-        // Ignore diagnostic logging failures.
-    }
-}
-
 /**
  * Dynamic import with retry — works around Android WebView transiently failing
  * to serve modules via the asset protocol while first-launch I/O is in progress.
@@ -89,7 +73,6 @@ async function importWithRetry(specifier, retries = 8, delay = 500) {
         try {
             return await import(buildSpecifier(i));
         } catch (error) {
-            bootError(`import('${specifier}') attempt ${i + 1}`, error);
             if (i === retries || error instanceof SyntaxError) throw error;
             console.warn(`TauriTavern: import('${specifier}') attempt ${i + 1} failed, retrying in ${delay}ms…`, error);
             await new Promise(r => setTimeout(r, delay));
@@ -100,20 +83,19 @@ async function importWithRetry(specifier, retries = 8, delay = 500) {
 function waitForPageLoad(timeoutMs = 5000) {
     return new Promise((resolve) => {
         if (document.readyState === 'complete') {
-            resolve('already-complete');
+            resolve();
             return;
         }
         let settled = false;
-        const finish = (reason) => {
+        const finish = () => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            window.removeEventListener('load', onLoad);
-            resolve(reason);
+            window.removeEventListener('load', finish);
+            resolve();
         };
-        const onLoad = () => finish('load-event');
-        const timer = setTimeout(() => finish(`timeout-${timeoutMs}ms(readyState=${document.readyState})`), timeoutMs);
-        window.addEventListener('load', onLoad, { once: true });
+        const timer = setTimeout(finish, timeoutMs);
+        window.addEventListener('load', finish, { once: true });
     });
 }
 
@@ -145,14 +127,12 @@ function showFallbackStartupError(error) {
 }
 
 async function initializeApplication() {
-    bootLog(`init.js: start (readyState=${document.readyState})`);
     if (PERF_ENABLED) {
         safePerfMark('tt:init:start');
     }
 
     try {
         await window.__TAURITAVERN_DEV_SW_READY__;
-        bootLog('init.js: dev_sw_ready ok; importing ./lib.js');
 
         // lib.js statically imports ./dist/lib.core.bundle.js, so this guarantees
         // core library exports are ready before loading the app. Heavy optional
@@ -161,7 +141,6 @@ async function initializeApplication() {
             safePerfMark('tt:init:import:lib:start');
         }
         await importWithRetry('./lib.js');
-        bootLog('init.js: ./lib.js loaded; importing ./tauri-main.js');
         if (PERF_ENABLED) {
             safePerfMark('tt:init:import:lib:end');
             safePerfMeasure('tt:init:import:lib', 'tt:init:import:lib:start', 'tt:init:import:lib:end');
@@ -171,7 +150,6 @@ async function initializeApplication() {
             safePerfMark('tt:init:import:tauri-main:start');
         }
         await importWithRetry('./tauri-main.js');
-        bootLog(`init.js: ./tauri-main.js loaded; waitForPageLoad (readyState=${document.readyState})`);
         if (PERF_ENABLED) {
             safePerfMark('tt:init:import:tauri-main:end');
             safePerfMeasure('tt:init:import:tauri-main', 'tt:init:import:tauri-main:start', 'tt:init:import:tauri-main:end');
@@ -180,16 +158,13 @@ async function initializeApplication() {
         if (PERF_ENABLED) {
             safePerfMark('tt:init:import:app:start');
         }
-        const loadReason = await waitForPageLoad();
-        bootLog(`init.js: waitForPageLoad -> ${loadReason}; importing ./script.js`);
+        await waitForPageLoad();
         await importWithRetry('./script.js');
-        bootLog('init.js: ./script.js module evaluated');
         if (PERF_ENABLED) {
             safePerfMark('tt:init:import:app:end');
             safePerfMeasure('tt:init:import:app', 'tt:init:import:app:start', 'tt:init:import:app:end');
         }
     } catch (error) {
-        bootError('init.js: initializeApplication', error);
         // Loading the dialog must not delay or replace the startup error.
         void importWithRetry('./scripts/tauri/startup/startup-status-overlay.js')
             .then(({ showStartupFailure }) => showStartupFailure(error))

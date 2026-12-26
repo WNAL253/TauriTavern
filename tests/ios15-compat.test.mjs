@@ -11,11 +11,12 @@ const POLYFILL_PATH = path.join(REPO_ROOT, 'src/lib/polyfill.js');
 const MACRO_BROWSER_PATH = path.join(REPO_ROOT, 'src/scripts/macros/engine/MacroBrowser.js');
 
 function runIsolated(source) {
-    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', source], {
+    const result = spawnSync(process.execPath, ['--input-type=module'], {
         cwd: REPO_ROOT,
+        input: source,
         encoding: 'utf8',
     });
-    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
 }
 
 test('iOS 15 polyfills install missing ES2022/ES2023 helpers and handle null-prototype objects', () => {
@@ -88,14 +89,116 @@ test('script.js avoids top-level await to prevent Safari 15 cyclic module deadlo
     assert.match(initSource, /await waitForPageLoad\(\);/);
 });
 
-test('index.html installs valid inline boot diagnostics overlay above preloader', () => {
+test('dynamic-styles.js guards window.CSSContainerRule before instanceof for iOS 15', () => {
+    const content = fs.readFileSync(path.join(REPO_ROOT, 'src/scripts/dynamic-styles.js'), 'utf8');
+    assert.match(content, /typeof window\.CSSContainerRule === 'function' && rule instanceof window\.CSSContainerRule/);
+});
+
+test('index.html has no temporary boot diagnostic overlay script', () => {
     const html = fs.readFileSync(path.join(REPO_ROOT, 'src/index.html'), 'utf8');
-    const match = html.match(/<script id="tt-boot-diag-script">([\s\S]*?)<\/script>/);
-    assert.ok(match, 'tt-boot-diag-script inline script should exist');
-    // Verify the inline script parses cleanly as classic JS (non-module).
-    new Function(match[1]);
-    assert.match(match[1], /window\.__TT_BOOT_LOG__\s*=/);
-    assert.match(match[1], /z-index:2147483647/);
+    assert.doesNotMatch(html, /tt-boot-diag-script/);
+});
+
+test('iOS 15 polyfills cover Response.json, AbortSignal.timeout/any, ES2024 helpers, and RegExp lookbehind', () => {
+    const polyfillCode = fs.readFileSync(POLYFILL_PATH, 'utf8');
+    runIsolated(`
+        import assert from 'node:assert/strict';
+
+        delete Response.json;
+        delete AbortSignal.timeout;
+        delete AbortSignal.any;
+        delete AbortSignal.prototype.throwIfAborted;
+        delete Promise.withResolvers;
+        delete Object.groupBy;
+        delete Map.groupBy;
+        delete URL.canParse;
+        delete URL.parse;
+        delete RegExp.escape;
+        delete String.prototype.isWellFormed;
+        delete String.prototype.toWellFormed;
+
+        (0, eval)(${JSON.stringify(polyfillCode)});
+
+        // Response.json
+        const resp = Response.json({ ok: true }, { status: 201 });
+        assert.equal(resp.status, 201);
+        assert.match(resp.headers.get('content-type'), /application\\/json/);
+        assert.deepEqual(await resp.json(), { ok: true });
+
+        // AbortSignal.timeout & AbortSignal.any & throwIfAborted
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const combined = AbortSignal.any([c1.signal, c2.signal]);
+        assert.equal(combined.aborted, false);
+        c2.abort(new Error('boom'));
+        assert.equal(combined.aborted, true);
+        assert.throws(() => combined.throwIfAborted(), /boom/);
+
+        const timed = AbortSignal.timeout(15);
+        await new Promise(r => setTimeout(r, 40));
+        assert.equal(timed.aborted, true);
+        assert.equal(timed.reason?.name, 'TimeoutError');
+
+        // ES2024 helpers
+        const { promise, resolve } = Promise.withResolvers();
+        resolve(42);
+        assert.equal(await promise, 42);
+        assert.deepEqual({ ...Object.groupBy([1, 2, 3, 4], x => x % 2 ? 'odd' : 'even') }, { odd: [1, 3], even: [2, 4] });
+        assert.equal(URL.canParse('https://example.com'), true);
+        assert.equal(URL.canParse('not a url'), false);
+        assert.equal(URL.parse('https://example.com/a')?.pathname, '/a');
+        assert.equal(URL.parse('not a url'), null);
+        assert.equal('abc'.isWellFormed(), true);
+        assert.equal('\\uD800'.isWellFormed(), false);
+        assert.equal('\\uD800'.toWellFormed(), '\\uFFFD');
+        assert.equal(RegExp.escape('a+b(c)'), 'a\\\\+b\\\\(c\\\\)');
+
+        // Simulate Safari 15.4 NativeRegExp that rejects lookbehind and /v flag
+        const RealRegExp = globalThis.RegExp;
+        class Safari15RegExp extends RealRegExp {
+            constructor(pattern, flags) {
+                const src = pattern instanceof RealRegExp ? pattern.source : String(pattern ?? '');
+                const fl = flags !== undefined ? String(flags) : (pattern instanceof RealRegExp ? pattern.flags : '');
+                if (fl.includes('v')) throw new SyntaxError('Invalid regular expression flags');
+                if (/\\(\\?<[=!]/.test(src)) throw new SyntaxError('Invalid regular expression: invalid group specifier name');
+                super(src, fl);
+            }
+        }
+        const Patched = globalThis.__TT_CREATE_LOOKBEHIND_REGEXP__(Safari15RegExp);
+
+        // Positive & negative lookbehind
+        const rePos = new Patched('(?<=foo)bar', 'g');
+        assert.equal(rePos instanceof Safari15RegExp, true);
+        assert.deepEqual('bar foobar bazfoobar'.match(rePos), ['bar', 'bar']);
+        assert.equal('bar foobar'.replace(rePos, 'X'), 'bar fooX');
+
+        const reNeg = new Patched('(?<!^|\\\\n\\\\s*)>', 'g');
+        assert.equal('> quote\\n  > quote2\\na>b'.replace(reNeg, '&gt;'), '> quote\\n  > quote2\\na&gt;b');
+
+        // Mid-pattern lookbehind + capturing groups (showdown-underscore style)
+        const reMid = new Patched('\\\\b(?<!_)_(?!_)(.*?)(?<!_)_(?!_)\\\\b', 'g');
+        assert.equal('a _italic_ and __bold__ and _ok_'.replace(reMid, '<em>$1</em>'), 'a <em>italic</em> and __bold__ and <em>ok</em>');
+
+        // Backreference remapping with preceding lookbehind
+        const reBackref = new Patched('(?<=:)(\\\\w+)-\\\\1', 'g');
+        assert.deepEqual('x:aa-aa y:ab-cd z:bb-bb'.match(reBackref), ['aa-aa', 'bb-bb']);
+
+        // Zero-length lookbehind split (SlashCommandAutoCompleteNameResult style)
+        const reSplit = new Patched('(?<==)');
+        assert.deepEqual('a=b=c'.split(reSplit), ['a=', 'b=', 'c']);
+
+        // Multiline lookbehind strict end-of-prefix anchor
+        const reMulti = new Patched('(?<=^foo)bar', 'gm');
+        assert.equal('foo\\nbar\\nfoobar'.replace(reMulti, 'X'), 'foo\\nbar\\nfooX');
+
+        // Chinese cliché removal style (Ny-bagu-remover style)
+        const reZh = new Patched('(?<![不没])空气仿佛凝固了', 'g');
+        assert.equal('空气仿佛凝固了，但不空气仿佛凝固了'.replace(reZh, ''), '，但不空气仿佛凝固了');
+
+        // Normal regex passes straight through without wrapping
+        const reNormal = new Patched('hello', 'i');
+        assert.equal(reNormal.test('HELLO'), true);
+    `);
 });
 
 test('iOS native Rust sources avoid static class references to iOS 18+/26+ Objective-C classes', () => {
