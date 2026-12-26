@@ -198,6 +198,13 @@ test('iOS 15 polyfills cover Response.json, AbortSignal.timeout/any, ES2024 help
         // Normal regex passes straight through without wrapping
         const reNormal = new Patched('hello', 'i');
         assert.equal(reNormal.test('HELLO'), true);
+
+        // Legacy static RegExp.$1..$9 must be own forwarding accessors (required by Apple JSC / Showdown)
+        assert.equal(Object.prototype.hasOwnProperty.call(Patched, '$1'), true);
+        assert.equal(Object.prototype.hasOwnProperty.call(Patched, '$2'), true);
+        /¨(K|G)(\\d+)\\1/.test('¨G12G');
+        assert.equal(Patched.$1, 'G');
+        assert.equal(Patched.$2, '12');
     `);
 });
 

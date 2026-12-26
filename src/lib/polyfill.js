@@ -750,6 +750,32 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
             get() { return PatchedRegExp; },
             configurable: true,
         });
+
+        // JavaScriptCore (Safari / iOS WebKit) requires the native RegExp constructor
+        // as `this` for legacy static properties ($1-$9, input, lastMatch, etc.).
+        // Forward them as own accessors so libraries like Showdown work identically.
+        const legacyStaticProps = [
+            '$1', '$2', '$3', '$4', '$5', '$6', '$7', '$8', '$9',
+            'input', '$_', 'lastMatch', '$&', 'lastParen', '$+',
+            'leftContext', '$`', 'rightContext', '$\'', 'multiline', '$*',
+        ];
+        for (const prop of legacyStaticProps) {
+            if (prop in BaseRegExp) {
+                Object.defineProperty(PatchedRegExp, prop, {
+                    get() { return BaseRegExp[prop]; },
+                    set(value) { BaseRegExp[prop] = value; },
+                    configurable: true,
+                });
+            }
+        }
+        if (typeof BaseRegExp.escape === 'function') {
+            Object.defineProperty(PatchedRegExp, 'escape', {
+                value: BaseRegExp.escape,
+                writable: true,
+                configurable: true,
+            });
+        }
+
         return PatchedRegExp;
     }
 
