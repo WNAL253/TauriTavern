@@ -2,17 +2,19 @@ import { expect, onTestFinished, test } from '@rstest/core';
 import { createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
 import { HOSTS } from '../helpers/host-identity.mjs';
 
-test('a mobile lorebook without size containment keeps the entire page scrollable after expansion', async () => {
+test.each([35, 36])('iOS keeps all %i lorebook entries reachable across expansion and paging', async count => {
     const { window, load, startHost, close } = await createFrontend({ identity: HOSTS.ios });
     onTestFinished(close);
     const doc = window.document;
     window.frameElement.style.cssText = 'width:428px;height:875px';
-    // Simulate both the missing layout behavior and the feature queries in iOS 15.
-    const style = doc.createElement('style');
-    style.textContent = '#world_popup_entries_list > .world_entry { content-visibility: visible !important; contain-intrinsic-block-size: none !important; }';
-    doc.head.append(style);
-    const supports = window.CSS.supports.bind(window.CSS);
-    window.CSS.supports = (...args) => !/content-visibility|contain-intrinsic/.test(args[0]) && supports(...args);
+    if (count === 36) {
+        // Original report: no size containment. The 35-entry case uses unmodified browser capabilities.
+        const style = doc.createElement('style');
+        style.textContent = '#world_popup_entries_list > .world_entry { content-visibility: visible !important; contain-intrinsic-block-size: none !important; }';
+        doc.head.append(style);
+        const supports = window.CSS.supports.bind(window.CSS);
+        window.CSS.supports = (...args) => !/content-visibility|contain-intrinsic/.test(args[0]) && supports(...args);
+    }
     await startHost();
     await load('script.js');
     const wi = await load('scripts/world-info.js');
@@ -22,7 +24,7 @@ test('a mobile lorebook without size containment keeps the entire page scrollabl
     const panel = doc.getElementById('WorldInfo');
     drawers.setTopLevelDrawerOpen(panel, true);
     doc.getElementById('world_info_sort_order').value = '13';
-    const ids = Array.from({ length: 36 }, (_, uid) => uid);
+    const ids = Array.from({ length: count }, (_, uid) => uid);
     const entries = ids.map(uid => ({
         ...structuredClone(wi.newWorldInfoEntryTemplate), uid, displayIndex: uid, comment: 'Entry ' + uid,
     }));
@@ -35,9 +37,15 @@ test('a mobile lorebook without size containment keeps the entire page scrollabl
         const rows = [...doc.querySelectorAll('#world_popup_entries_list > .world_entry')];
         expect(rows.map(row => Number(row.getAttribute('uid')))).toEqual(ids.slice(start, start + 10));
         const last = rows.at(-1).querySelector('.inline-drawer-header');
+        // Stale offscreen state must not hide a header on iOS.
+        rows.at(-1).classList.add('dormant');
         const first = rows[0].querySelector('.inline-drawer');
         for (const open of [false, true, false]) {
-            if (drawers.isInlineDrawerOpen(first) !== open) drawers.toggleInlineDrawer(first, 0);
+            if (drawers.isInlineDrawerOpen(first) !== open) {
+                const finished = new Promise(resolve => first.addEventListener('inline-drawer-motion-complete', resolve, { once: true }));
+                drawers.toggleInlineDrawer(first, count === 35 ? 160 : 0);
+                await finished;
+            }
             // Wait until offscreen entries have had their intersection callbacks.
             await new Promise(resolve => {
                 const observer = new window.IntersectionObserver(() => {
@@ -47,6 +55,8 @@ test('a mobile lorebook without size containment keeps the entire page scrollabl
                 observer.observe(last);
             });
             expect(rows.every(row => row.querySelector('.inline-drawer-header').offsetHeight > 0)).toBe(true);
+            expect(window.getComputedStyle(last.closest('.world_entry')).contentVisibility).not.toBe('hidden');
+            expect(panel.scrollHeight).toBeGreaterThan(panel.clientHeight);
             panel.scrollTop = panel.scrollHeight;
             expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(panel.getBoundingClientRect().bottom + 1);
             expect(last.getBoundingClientRect().top).toBeGreaterThan(panel.getBoundingClientRect().top);
@@ -54,6 +64,8 @@ test('a mobile lorebook without size containment keeps the entire page scrollabl
         }
         if (start + 10 < ids.length) await wait(() => doc.querySelector('#world_info_pagination .paginationjs-next a').click());
     }
+    await wait(() => doc.querySelector('#world_info_pagination .paginationjs-first a').click());
+    expect(doc.querySelectorAll('#world_popup_entries_list > .world_entry')).toHaveLength(10);
 }, 30_000);
 
 test('editing a reattached lorebook does not overwrite changes made while detached', async () => {

@@ -5,7 +5,7 @@
     if (globalThis.__TT_DIAG_LOG_INSTALLED__) return;
     globalThis.__TT_DIAG_LOG_INSTALLED__ = true;
 
-    const BUILD_TAG = 'ios15-diag-v2';
+    const BUILD_TAG = 'ios15-wi-v3';
     const MAX_ENTRIES = 400;
     const t0 = Date.now();
     const entries = [];
@@ -142,6 +142,14 @@
         if (panelEl) {
             panelEl.style.display = isOpen ? 'flex' : 'none';
             if (isOpen && listEl) {
+                const drawer = document.querySelector('#WorldInfo.openDrawer');
+                const list = drawer?.querySelector('#world_popup_entries_list');
+                if (list) {
+                    const rows = Array.from(list.querySelectorAll(':scope > .world_entry'));
+                    const shown = rows.filter(row => row.querySelector('.inline-drawer-header')?.offsetHeight > 0);
+                    const range = drawer.querySelector('.paginationjs-nav')?.textContent.trim() || '?';
+                    pushLog('INFO', `[WI] 范围 ${range}，条目 ${rows.length}，有高度的标题 ${shown.length}，休眠 ${list.querySelectorAll('.world_entry.dormant').length}，面板高度 ${drawer.clientHeight}/${drawer.scrollHeight}`);
+                }
                 listEl.scrollTop = listEl.scrollHeight;
             }
         }

@@ -37,13 +37,14 @@ PBX="src-tauri/crates/tauritavern/gen/apple/tauritavern.xcodeproj/project.pbxpro
 INFO_PLIST="src-tauri/crates/tauritavern/gen/apple/tauritavern_iOS/Info.plist"
 PBX_BAK="$(mktemp)"
 PLIST_BAK="$(mktemp)"
+BUILD_START="$(mktemp)"
 cp "$PBX" "$PBX_BAK"
 cp "$INFO_PLIST" "$PLIST_BAK"
 
 cleanup() {
   cp "$PBX_BAK" "$PBX" || true
   cp "$PLIST_BAK" "$INFO_PLIST" || true
-  rm -f "$PBX_BAK" "$PLIST_BAK" || true
+  rm -f "$PBX_BAK" "$PLIST_BAK" "$BUILD_START" || true
 }
 trap cleanup EXIT
 
@@ -59,6 +60,7 @@ perl -0pi -e '
 ' "$PBX"
 
 echo "==> Building unsigned iOS archive via Tauri CLI (thin LTO for faster local builds)..."
+touch "$BUILD_START"
 set +e
 TAURITAVERN_IOS_POLICY_PROFILE="$IOS_POLICY_PROFILE" \
 TAURITAVERN_SKIP_WEB_BUILD=1 \
@@ -69,9 +71,15 @@ tauri_exit=$?
 set -e
 echo "tauri ios build exited with status $tauri_exit (exportArchive failure without cert is expected)"
 
-app_path="$(find src-tauri/crates/tauritavern/gen/apple/build -type d -name 'TauriTavern.app' -print -quit || true)"
-if [ -z "$app_path" ] || [ ! -d "$app_path" ]; then
-  echo "error: TauriTavern.app was not produced by xcodebuild archive" >&2
+# Export can fail without a signing certificate. Accept only a completed archive from this invocation.
+archive_info="$(find src-tauri/crates/tauritavern/gen/apple/build -type f -path '*.xcarchive/Info.plist' -newer "$BUILD_START" -print)"
+if [ -z "$archive_info" ] || [[ "$archive_info" == *$'\n'* ]]; then
+  echo "error: Expected exactly one new .xcarchive (tauri exit $tauri_exit). Refusing to package an old app." >&2
+  exit 1
+fi
+app_path="${archive_info%/Info.plist}/Products/Applications/TauriTavern.app"
+if [ ! -f "$app_path/TauriTavern" ]; then
+  echo "error: Missing executable in new archive: $app_path" >&2
   exit 1
 fi
 echo "==> Found built app bundle: $app_path"
