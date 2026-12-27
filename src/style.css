@@ -6001,6 +6001,14 @@ body:not(.caption) .mes_img_caption {
     }
 }
 
+/* Avoid recompositing a blurred, clipped surface over every live chat update on older iOS. */
+body.tt-legacy-ios-drawers[data-generating="true"] .drawer-content:is(.openDrawer, .closedDrawer) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    clip-path: none;
+    transition: none;
+}
+
 body.movingUI .inline-drawer-maximize {
     display: none;
 }

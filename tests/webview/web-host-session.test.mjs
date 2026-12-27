@@ -2,10 +2,11 @@ import { expect, onTestFinished, test } from '@rstest/core';
 import { captureBrowserErrors, createFrontend } from '../helpers/frontend.mjs';
 import { HOSTS } from '../helpers/host-identity.mjs';
 
-async function openSession(options) {
+async function openSession(options, configureWindow = () => {}) {
     const frontend = await createFrontend(options);
     onTestFinished(frontend.close);
     const { window, load, startHost } = frontend;
+    configureWindow(window);
     const { errors, failed } = captureBrowserErrors(window);
     await startHost();
     const main = (await load('script.js'));
@@ -96,6 +97,53 @@ for (const identity of [HOSTS.windows, HOSTS.android]) {
         expect(second.errors).toEqual([]);
     }, 30_000);
 }
+
+test('older iOS keeps the streaming reply across API and user settings drawer switches', async () => {
+    const { window, main, load, failed, errors } = await openSession({ identity: HOSTS.ios }, win => {
+        win.frameElement.style.cssText = 'width:428px;height:875px';
+        const supports = win.CSS.supports.bind(win.CSS);
+        win.CSS.supports = (...args) => !['transition-behavior', 'field-sizing'].includes(args[0]) && supports(...args);
+    });
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const { getCurrentStreamingRenderInterval } = await load('scripts/tauri/perf/streaming-render-policy.js');
+    const { subscribeDrawerState } = await load('scripts/drawers.js');
+    const { document } = window;
+    const samples = [];
+    const chunks = [];
+    async function toggle(id) {
+        const panel = document.getElementById(id);
+        const changed = new Promise(resolve => {
+            const unsubscribe = subscribeDrawerState(panel, () => {
+                unsubscribe();
+                resolve();
+            });
+        });
+        panel.closest('.drawer').querySelector('.drawer-icon').click();
+        await changed;
+        return panel;
+    }
+    eventSource.on(event_types.STREAM_TOKEN_RECEIVED, async text => {
+        chunks.push(text);
+        const id = ['rm_api_block', 'user-settings-block'][chunks.length - 1];
+        if (!id) return;
+        const panel = await toggle(id);
+        samples.push([id, panel.offsetHeight > 0, window.getComputedStyle(panel).clipPath, getCurrentStreamingRenderInterval(30)]);
+    });
+    await Promise.race([window.jQuery('#api_button_openai').triggerHandler('click'), failed]);
+    window.jQuery('#send_textarea').val('Continue the story');
+    await Promise.race([main.sendTextareaMessage(), failed]);
+    await main.waitForGenerationIdle();
+    expect(samples).toEqual([
+        ['rm_api_block', true, 'none', 250],
+        ['user-settings-block', true, 'none', 250],
+    ]);
+    await toggle('user-settings-block');
+    expect(getCurrentStreamingRenderInterval(30)).toBe(1000 / 30);
+    expect(chunks.at(-1)).toBe('A replayed reply.');
+    expect(main.chat.at(-1).mes).toBe('A replayed reply.');
+    expect(document.querySelector('#chat .mes:last-child .mes_text').textContent.trim()).toBe('A replayed reply.');
+    expect(errors).toEqual([]);
+}, 30_000);
 
 test('Web Host stream reads replay an unacknowledged cursor and cancellation releases a blocked read', async () => {
     const { window, fixture, close } = await createFrontend();

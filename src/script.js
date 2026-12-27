@@ -36,7 +36,7 @@ import {
 import { initDrawers, getTopLevelDrawerPanel, isTopLevelDrawerOpen, setTopLevelDrawerOpen, toggleInlineDrawer } from './scripts/drawers.js';
 import { initializeCodeMirrorEditor } from './scripts/tauri/codemirror-editor.js';
 import { getListThumbnailUrl, initializeListThumbnails } from './scripts/tauri/list-thumbnails.js';
-import { getStreamingRenderInterval, normalizeStreamingFps } from './scripts/tauri/perf/streaming-render-policy.js';
+import { getCurrentStreamingRenderInterval, normalizeStreamingFps } from './scripts/tauri/perf/streaming-render-policy.js';
 import {
     CHAT_COMMIT_REASON,
     initializeColdSwipes,
@@ -1255,6 +1255,9 @@ async function firstLoadInit() {
         void prefetchBackgrounds();
         syncMobileImmersiveFullscreenUi();
         initKeyboard();
+        // Older WKWebViews cannot transition display when a drawer opens over a live chat.
+        document.body.classList.toggle('tt-legacy-ios-drawers',
+            hostPlatform() === 'ios' && !CSS.supports('transition-behavior', 'allow-discrete'));
         initDrawers();
         initDynamicStyles();
         initTags();
@@ -4800,10 +4803,7 @@ class StreamingProcessor {
 
         try {
             const streamingFps = normalizeStreamingFps(power_user.streaming_fps);
-            const sw = new Stopwatch(getStreamingRenderInterval({
-                configuredFps: streamingFps,
-                hidden: document.hidden,
-            }));
+            const sw = new Stopwatch(getCurrentStreamingRenderInterval(streamingFps));
             const timestamps = [];
             for await (const { text, swipes, logprobs, toolCalls, state } of this.generator()) {
                 const now = Date.now();
@@ -4830,10 +4830,7 @@ class StreamingProcessor {
                 this.requestContext = state?.requestContext ?? null;
                 this.promptCache = getPromptCacheUsage(state?.usage);
                 await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, text);
-                sw.interval = getStreamingRenderInterval({
-                    configuredFps: streamingFps,
-                    hidden: document.hidden,
-                });
+                sw.interval = getCurrentStreamingRenderInterval(streamingFps);
                 await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
             }
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
@@ -12984,10 +12981,8 @@ export async function doNavbarIconClick() {
 
         // Set the height of "autoSetHeight" textareas within the drawer to their scroll height
         if (!CSS.supports('field-sizing', 'content')) {
-            const textareas = panel.querySelectorAll('textarea.autoSetHeight');
-            for (const textarea of textareas) {
-                await resetScrollHeight($(textarea));
-            }
+            // Batch writes and measurements to avoid a full layout per control.
+            await resetScrollHeight($(panel).find('textarea.autoSetHeight'));
         }
     } else {
         setTopLevelDrawerOpen(panel, false);

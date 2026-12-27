@@ -24,7 +24,7 @@ export function normalizeStreamingFps(configuredFps) {
  * Network chunks and stream events remain unthrottled.
  * @param {object} options Render policy inputs.
  * @param {number} options.configuredFps Validated streaming FPS.
- * @param {boolean} options.hidden Whether the document is hidden.
+ * @param {boolean} options.hidden Whether the preview is hidden or covered.
  * @returns {number} Render interval in milliseconds.
  */
 export function getStreamingRenderInterval({ configuredFps, hidden }) {
@@ -35,6 +35,17 @@ export function getStreamingRenderInterval({ configuredFps, hidden }) {
     }
 
     return configuredInterval;
+}
+
+/**
+ * Reuse the background preview budget while an older iOS WebView paints a drawer over the chat.
+ * Read the current state on each tick so closing the last drawer restores the configured FPS.
+ * @param {number} configuredFps Validated streaming FPS.
+ */
+export function getCurrentStreamingRenderInterval(configuredFps) {
+    const covered = document.body?.classList.contains('tt-legacy-ios-drawers')
+        && document.getElementsByClassName('drawer-content openDrawer').length > 0;
+    return getStreamingRenderInterval({ configuredFps, hidden: document.hidden || Boolean(covered) });
 }
 
 /**
@@ -77,7 +88,7 @@ export function createStreamingRenderScheduler(readConfiguredFps) {
             configuredFps = configured;
             streamingFps = normalizeStreamingFps(configured);
         }
-        const interval = getStreamingRenderInterval({ configuredFps: streamingFps, hidden: document.hidden });
+        const interval = getCurrentStreamingRenderInterval(streamingFps);
         const wait = lastRender + interval - performance.now();
         if (wait > 0) {
             timer = setTimeout(() => {
