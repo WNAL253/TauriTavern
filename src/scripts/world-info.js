@@ -33,6 +33,7 @@ import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { renderTemplateAsync } from './templates.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
+import { hostPlatform } from './util/host-identity.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
 import { normalizeWorldInfoActivationBatch } from './tauritavern/agent/world-info-activation.js';
 import { canPrefetchWorldInfoTokenCount, getWorldInfoTokenPrefetchBatch } from './world-info-token-prefetch.js';
@@ -89,12 +90,15 @@ function fitTitles(titles) {
     for (const title of titles) title.style.height = '';
     resetScrollHeight(titles.filter(title => title.scrollHeight > title.clientHeight * 1.5));
 }
-// Entries near the visible part of the editor are awake, the rest dormant. Titles are fitted on an entry's first wake.
-// Hiding the header without a retained block size collapses the row and removes it from the scroll range.
-const canParkEntryHeaders = CSS.supports('content-visibility', 'auto')
+// Keep every header in normal flow on iOS. Parsing the CSS does not guarantee WebKit
+// will preserve a row's height as the preceding editor opens and closes.
+const worldInfoPanel = document.getElementById('WorldInfo');
+const canParkEntryHeaders = hostPlatform() !== 'ios'
+    && CSS.supports('content-visibility', 'auto')
     && CSS.supports('contain-intrinsic-block-size', 'auto 140px');
+worldInfoPanel.classList.toggle('wi-park-entries', canParkEntryHeaders);
 const fittedEntries = new WeakSet();
-const entryWaker = new IntersectionObserver(observations => {
+const entryWaker = new IntersectionObserver((observations, observer) => {
     const titles = [];
     for (const { target, isIntersecting } of observations) {
         // A focused entry stays awake so it keeps the focus.
@@ -104,10 +108,12 @@ const entryWaker = new IntersectionObserver(observations => {
         if (isIntersecting && !fittedEntries.has(target)) {
             fittedEntries.add(target);
             titles.push(target.querySelector('textarea[name="comment"]'));
+            // In full-page mode the observer only fits the title once. It never controls visibility.
+            if (!canParkEntryHeaders) observer.unobserve(target);
         }
     }
     fitTitles(titles);
-}, { root: document.getElementById('WorldInfo'), rootMargin: '50% 0px' });
+}, { root: worldInfoPanel, rootMargin: '50% 0px' });
 // A press outside the fields places no selection, which WebKit would search the whole list for. It still leaves the
 // field being edited, so fields that save on change commit.
 worldEntriesList[0].addEventListener('mousedown', event => {
