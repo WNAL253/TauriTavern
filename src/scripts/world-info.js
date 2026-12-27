@@ -90,12 +90,17 @@ function fitTitles(titles) {
     resetScrollHeight(titles.filter(title => title.scrollHeight > title.clientHeight * 1.5));
 }
 // Entries near the visible part of the editor are awake, the rest dormant. Titles are fitted on an entry's first wake.
+// Hiding the header without a retained block size collapses the row and removes it from the scroll range.
+const canParkEntryHeaders = CSS.supports('content-visibility', 'auto')
+    && CSS.supports('contain-intrinsic-block-size', 'auto 140px');
 const fittedEntries = new WeakSet();
 const entryWaker = new IntersectionObserver(observations => {
     const titles = [];
     for (const { target, isIntersecting } of observations) {
         // A focused entry stays awake so it keeps the focus.
-        target.classList.toggle('dormant', !isIntersecting && !target.contains(document.activeElement));
+        if (canParkEntryHeaders) {
+            target.classList.toggle('dormant', !isIntersecting && !target.contains(document.activeElement));
+        }
         if (isIntersecting && !fittedEntries.has(target)) {
             fittedEntries.add(target);
             titles.push(target.querySelector('textarea[name="comment"]'));

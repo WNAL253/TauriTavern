@@ -16,6 +16,8 @@ mod thread_pool;
 mod window;
 
 use std::sync::Arc;
+#[cfg(target_os = "ios")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::Manager;
 use tt_adapter_storage_core::commit_stage::PageGeneration;
@@ -34,6 +36,10 @@ pub(crate) use shutdown::exit_for_safe_mode;
 #[cfg(target_os = "windows")]
 pub(crate) use shutdown::request_frontend_shutdown;
 
+// The old page cannot log its own process termination. Report it once in the replacement page.
+#[cfg(target_os = "ios")]
+static MAIN_CONTENT_TERMINATED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn run() {
     thread_pool::configure();
 
@@ -43,10 +49,36 @@ pub(crate) fn run() {
     // Builder order is part of the host contract: install native capabilities,
     // run setup to publish managed state and create the window, then expose the
     // fixed command registry.
-    plugins::install(tauri::Builder::default())
+    let builder = plugins::install(tauri::Builder::default());
+    #[cfg(target_os = "ios")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        tracing::warn!(
+            label = webview.label(),
+            "WKWebView content process terminated"
+        );
+        if webview.label() == "main" {
+            MAIN_CONTENT_TERMINATED.store(true, Ordering::Relaxed);
+        }
+        // Installing a hook replaces tauri-runtime-wry's default recovery. Preserve its reload.
+        if let Err(error) = webview.reload() {
+            tracing::error!("Failed to reload WKWebView after process termination: {error}");
+        }
+    });
+    builder
         .setup(setup::setup)
         .invoke_handler(invoke_handler())
         .on_page_load(|webview, payload| {
+            #[cfg(target_os = "ios")]
+            if payload.event() == tauri::webview::PageLoadEvent::Finished
+                && webview.label() == "main"
+                && MAIN_CONTENT_TERMINATED.swap(false, Ordering::Relaxed)
+            {
+                if let Err(error) = webview.eval(
+                    "console.warn('[WKWebView] WebContent process terminated. 网页进程已终止，应用已重新加载页面。')",
+                ) {
+                    tracing::warn!("Failed to report WKWebView recovery: {error}");
+                }
+            }
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 if webview.label() == "main" {
                     webview.state::<Arc<PageGeneration>>().advance();
