@@ -3,7 +3,80 @@ import test from 'node:test';
 
 import { jsonResponse } from '../src/tauri/main/http-utils.js';
 import { createRouteRegistry } from '../src/tauri/main/router.js';
-import { consumeGenerationStream } from '../src/tauri/main/services/ai/generation-stream.js';
+import { consumeGenerationStream, serveGenerationStream } from '../src/tauri/main/services/ai/generation-stream.js';
+
+test('a stalled SSE consumer bounds replay reads, then resumes in order through DONE', async () => {
+    const batches = 128;
+    let reads = 0;
+    let closed = 0;
+    const payload = '文'.repeat(2048);
+    const response = await serveGenerationStream({
+        start: async () => {}, quiet: true, errorChunk: () => ({}),
+        lifecycle: { reportStreamChunk() {}, finish() {} },
+        safeInvoke: async (command, { afterSeq }) => {
+            if (command === 'close_generation_stream') { closed++; return; }
+            assert.equal(afterSeq, reads++);
+            if (afterSeq === batches) return { status: 'done', events: [{ type: 'done', seq: afterSeq + 1 }] };
+            return { status: 'running', events: [{ type: 'chunk', seq: afterSeq + 1, data: afterSeq + payload }] };
+        },
+    });
+    // Let all immediately available reads run without consuming the body.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(reads > 0 && reads < batches, `read ${reads} batches before consumption`);
+    const expected = Array.from({ length: batches }, (_, i) => `data: ${i}${payload}\n\n`).join('');
+    assert.equal(await response.text(), expected + 'data: [DONE]\n\n');
+    assert.equal(closed, 1);
+});
+
+test('cancelling with pending SSE data releases the native stream and lifecycle once', async () => {
+    let closed = 0;
+    const finishes = [];
+    const pending = Promise.withResolvers();
+    const queued = Promise.withResolvers();
+    const response = await serveGenerationStream({
+        start: async () => {}, quiet: true, errorChunk: () => ({}),
+        lifecycle: { reportStreamChunk() {}, finish(result) { finishes.push(result); } },
+        safeInvoke: async (command, { afterSeq }) => {
+            if (command === 'close_generation_stream') {
+                closed++;
+                pending.resolve({ status: 'cancelled', events: [] });
+                return;
+            }
+            if (!afterSeq) return { status: 'running', events: [{ type: 'chunk', seq: 1, data: 'pending' }] };
+            queued.resolve();
+            return pending.promise;
+        },
+    });
+    await queued.promise;
+    await response.body.cancel();
+    assert.equal(closed, 1);
+    assert.equal(finishes.length, 1);
+    assert.equal(finishes[0].success, false);
+});
+
+test('aborting a full SSE queue does not resume cursor reads or leak the upstream session', async () => {
+    const abort = new AbortController();
+    const finished = Promise.withResolvers();
+    let reads = 0;
+    let closes = 0;
+    const response = await serveGenerationStream({
+        start: async () => {}, quiet: true, signal: abort.signal, errorChunk: () => ({}),
+        lifecycle: { reportStreamChunk() {}, finish: finished.resolve },
+        safeInvoke: async (command, { afterSeq }) => {
+            if (command === 'close_generation_stream') { closes++; return; }
+            if (++reads > 1) throw new Error('unexpected read');
+            return { status: 'running', events: [{ type: 'chunk', seq: afterSeq + 1, data: 'x'.repeat(32768) }] };
+        },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    abort.abort();
+    const result = await finished.promise;
+    assert.equal(result.success, false);
+    assert.equal(result.notifyFailure, false);
+    await response.body.cancel();
+    assert.equal(reads, 1);
+    assert.equal(closes, 1);
+});
 
 function installBrowserShims() {
     globalThis.window ??= {};

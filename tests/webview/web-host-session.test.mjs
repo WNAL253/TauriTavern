@@ -104,8 +104,9 @@ function emulateOlderIos(win) {
     win.CSS.supports = (...args) => !['transition-behavior', 'field-sizing'].includes(args[0]) && supports(...args);
 }
 
-test('entering delete mode keeps the reading position when iOS ignores preventScroll', async () => {
-    const { window, main, fixture, waitUntilComplete, failed, errors } = await openSession({ identity: HOSTS.ios }, emulateOlderIos);
+async function openLongIosChat() {
+    const session = await openSession({ identity: HOSTS.ios }, emulateOlderIos);
+    const { window, main, fixture, waitUntilComplete, failed } = session;
     const { document } = window;
     const chat = document.getElementById('chat');
     const records = fixture.chatFiles.get('review-chat').split('\n');
@@ -121,6 +122,11 @@ test('entering delete mode keeps the reading position when iOS ignores preventSc
         for (let i = 0; i < 3; i++) await new Promise(resolve => window.requestAnimationFrame(resolve));
     };
     await settle();
+    return { ...session, chat, settle, document };
+}
+
+test('entering delete mode keeps the reading position when iOS ignores preventScroll', async () => {
+    const { window, document, chat, settle, waitUntilComplete, errors } = await openLongIosChat();
     chat.scrollTop = (chat.scrollHeight - chat.clientHeight) / 2;
     await settle();
     const before = chat.scrollTop;
@@ -139,6 +145,52 @@ test('entering delete mode keeps the reading position when iOS ignores preventSc
     expect(checkbox.offsetHeight).toBe(0);
     expect(errors).toEqual([]);
 });
+
+test('older iOS keeps receiving while reading history, catches up on return and finalizes away from the end', async () => {
+    const { window, main, load, chat, settle, failed, errors } = await openLongIosChat();
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const { power_user } = await load('scripts/power-user.js');
+    power_user.auto_scroll_chat_to_bottom = true;
+    power_user.streaming_fps = 12;
+    const latest = () => chat.querySelector('.mes:last-child .mes_text').textContent.trim();
+    const scroll = top => {
+        chat.scrollTop = top;
+        chat.dispatchEvent(new window.Event('scroll'));
+    };
+    const chunks = [];
+    const samples = [];
+    const now = window.Date.now;
+    let elapsed = 0;
+    window.Date.now = () => now() + elapsed;
+    eventSource.on(event_types.STREAM_TOKEN_RECEIVED, async text => {
+        chunks.push(text);
+        // Advance the preview clock deterministically, even for a synchronous replay.
+        elapsed += 300;
+        if (chunks.length === 1) {
+            await settle();
+            main.scrollChatToBottom({ waitForFrame: true, followStream: true });
+            scroll(100);
+            await settle();
+            samples.push(chat.scrollTop, latest());
+        } else {
+            samples.push(main.chat.at(-1).mes.trim(), latest());
+            scroll(chat.scrollHeight);
+            samples.push(latest());
+            scroll(100);
+        }
+    });
+    await Promise.race([window.jQuery('#api_button_openai').triggerHandler('click'), failed]);
+    window.jQuery('#send_textarea').val('Continue the story');
+    await Promise.race([main.sendTextareaMessage(), failed]);
+    await main.waitForGenerationIdle();
+    await settle();
+    expect(chunks.at(-1)).toBe('A replayed reply.');
+    expect(samples).toEqual([100, '…', 'A replayed', '…', 'A replayed']);
+    expect(main.chat.at(-1).mes).toBe('A replayed reply.');
+    expect(latest()).toBe('A replayed reply.');
+    expect(chat.scrollTop).toBe(100);
+    expect(errors).toEqual([]);
+}, 30_000);
 
 test('older iOS keeps the streaming reply across API and user settings drawer switches', async () => {
     const { window, main, load, failed, errors } = await openSession({ identity: HOSTS.ios }, emulateOlderIos);
@@ -221,7 +273,9 @@ test('iOS diagnostics keep only a count snapshot across a WebContent restart', a
     message.append(slot, document.createElement('iframe'));
     chat.replaceChildren(message);
     document.body.dataset.generating = 'true';
-    log.trackChat(chat);
+    log.trackChat(chat, () => [27, 451, 92, 1]);
+    chat.dispatchEvent(new first.window.Event('touchmove'));
+    document.dispatchEvent(new first.window.Event('visibilitychange'));
     log.push('WARN', 'large warning ' + 'x'.repeat(100000));
     expect(log.getAllText().length).toBeLessThan(5000);
     const panel = document.getElementById('tt-diag-panel');
@@ -237,11 +291,38 @@ test('iOS diagnostics keep only a count snapshot across a WebContent restart', a
     expect(next.getAllText()).not.toContain('上次页面');
     second.window.console.warn('[WKWebView] WebContent process terminated.');
     expect(next.getAllText()).toContain('生成中=1');
+    expect(next.getAllText()).toContain('近3秒触摸滑动=1，已收分块=27，正文长度=451，思考长度=92，已暂停预览=1');
     expect(next.getAllText()).toContain('已挂载消息=1');
     expect(next.getAllText()).toContain('聊天内iframe=2，其中受管理=1');
     expect(next.getAllText()).not.toContain('private slot');
     expect(next.getAllText()).not.toContain('private chat body');
     expect(next.getAllText()).not.toContain('large warning');
+});
+
+test('a long SSE replay preserves multibyte text and terminates after a retried read', async () => {
+    const { load, close } = await createFrontend({ identity: HOSTS.ios });
+    onTestFinished(close);
+    const { serveGenerationStream } = await load('tauri/main/services/ai/generation-stream.js');
+    const pieces = Array.from({ length: 256 }, (_, i) => i + ' 流式回复🌊'.repeat(80));
+    let interrupted = false;
+    let closes = 0;
+    const result = await serveGenerationStream({
+        start: async () => {}, quiet: true, errorChunk: () => ({}),
+        lifecycle: { reportStreamChunk() {}, finish() {} },
+        safeInvoke: async (command, { afterSeq }) => {
+            if (command === 'close_generation_stream') { closes++; return; }
+            if (afterSeq === 128 && !interrupted) {
+                interrupted = true;
+                throw new Error('temporary loss of transport');
+            }
+            if (afterSeq === pieces.length) return { status: 'done', events: [{ type: 'done', seq: afterSeq + 1 }] };
+            return { status: 'running', events: [{ type: 'chunk', seq: afterSeq + 1, data: pieces[afterSeq] }] };
+        },
+    });
+    const text = await result.text();
+    expect(interrupted).toBe(true);
+    expect(text === pieces.map(s => `data: ${s}\n\n`).join('') + 'data: [DONE]\n\n').toBe(true);
+    expect(closes).toBe(1);
 });
 
 test('Web Host stream reads replay an unacknowledged cursor and cancellation releases a blocked read', async () => {

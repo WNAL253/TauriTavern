@@ -1258,7 +1258,7 @@ async function firstLoadInit() {
         // Older WKWebViews cannot transition display when a drawer opens over a live chat.
         const legacyIos = isLegacyIosWebView();
         document.body.classList.toggle('tt-legacy-ios-drawers', legacyIos);
-        if (legacyIos) globalThis.__TT_DIAG_LOG__?.trackChat?.(chatElement[0]);
+        if (legacyIos) globalThis.__TT_DIAG_LOG__?.trackChat?.(chatElement[0], () => streamingProcessor?.getStreamStats());
         initDrawers();
         initDynamicStyles();
         initTags();
@@ -3781,13 +3781,16 @@ let requestId = null;
  * Scrolls the chat to the bottom if configured to do so.
  * @param {object} [options] Options
  * @param {boolean} [options.waitForFrame] If true, waits for the animation frame before scrolling
+ * @param {boolean} [options.followStream] Cancel a queued follow if the reader has scrolled away.
  */
-export function scrollChatToBottom({ waitForFrame } = {}) {
+export function scrollChatToBottom({ waitForFrame, followStream = false } = {}) {
     if (!power_user.auto_scroll_chat_to_bottom) {
         return;
     }
 
     const doScroll = () => {
+        requestId = null;
+        if (followStream && scrollLock) return;
         let position = getChatScrollHeight();
 
         if (power_user.waifuMode) {
@@ -3798,8 +3801,8 @@ export function scrollChatToBottom({ waitForFrame } = {}) {
             }
         }
 
+        if (followStream && !power_user.waifuMode && position - chatElement[0].clientHeight - getChatScrollTop() < 1) return;
         setChatScrollTop(position);
-        requestId = null;
     };
 
     // Do not check truthiness. requestId can loop to zero.
@@ -4467,6 +4470,9 @@ class StreamingProcessor {
      */
     constructor(type, forceName2, timeStarted, continueMessage, promptReasoning) {
         this.result = '';
+        this.legacyIos = isLegacyIosWebView();
+        this.previewDeferred = false;
+        this.chunkCount = 0;
         this.messageId = -1;
         /** @type {HTMLElement} */
         this.messageDom = null;
@@ -4524,6 +4530,20 @@ class StreamingProcessor {
             await this.reasoningHandler.process(messageId, false, this.promptReasoning);
         }
         this.reasoningHandler.updateDom(messageId);
+    }
+
+    getStreamStats() {
+        return [this.chunkCount, this.result?.length ?? 0, this.reasoningHandler.reasoning?.length ?? 0, Number(this.previewDeferred)];
+    }
+
+    // Keep the model current while reading history. Catch up with a single
+    // transient write even if the provider pauses before its next chunk.
+    resumePreview() {
+        if (!this.previewDeferred || this.isFinished || this.isStopped || !this.messageDom?.isConnected) return;
+        this.previewDeferred = false;
+        this.reasoningHandler.updateDom(this.messageId);
+        this.writeMesText(this.messageId, chat[this.messageId].mes);
+        scrollChatToBottom({ waitForFrame: true, followStream: true });
     }
 
     markUIGenStarted() {
@@ -4591,7 +4611,8 @@ class StreamingProcessor {
             this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
             const mesChanged = chat[messageId].mes !== processedText;
-            await this.#checkDomElements(messageId);
+            this.previewDeferred = this.legacyIos && !isFinal && scrollLock && !power_user.waifuMode;
+            if (!this.previewDeferred) await this.#checkDomElements(messageId);
             const currentTime = new Date();
             chat[messageId].mes = processedText;
             chat[messageId].gen_started = this.timeStarted;
@@ -4607,8 +4628,8 @@ class StreamingProcessor {
             processedText = chat[messageId].mes;
 
             // Token count update.
-            const tokenCountText = this.reasoningHandler.reasoning + processedText;
-            const currentTokenCount = isFinal && shouldCountMessageTokens() ? await getTokenCountAsync(tokenCountText, 0) : 0;
+            const currentTokenCount = isFinal && shouldCountMessageTokens()
+                ? await getTokenCountAsync(this.reasoningHandler.reasoning + processedText, 0) : 0;
             if (currentTokenCount) {
                 chat[messageId].extra.token_count = currentTokenCount;
                 if (this.messageTokenCounterDom instanceof HTMLElement) {
@@ -4624,6 +4645,11 @@ class StreamingProcessor {
                     'gen_finished': chat[messageId].gen_finished,
                     'extra': structuredClone(chat[messageId].extra),
                 };
+            }
+
+            if (this.previewDeferred) {
+                this.setFirstSwipe(messageId);
+                return;
             }
 
             if (this.messageDom instanceof HTMLElement && this.messageTextDom instanceof HTMLElement) {
@@ -4647,12 +4673,11 @@ class StreamingProcessor {
                     this.messageTimerDom.title = timePassed.timerTitle;
                 }
             }
-
             this.setFirstSwipe(messageId);
         }
 
         if (!scrollLock) {
-            scrollChatToBottom({ waitForFrame: true });
+            scrollChatToBottom({ waitForFrame: true, followStream: this.legacyIos });
         }
     }
 
@@ -4805,10 +4830,13 @@ class StreamingProcessor {
         try {
             const streamingFps = normalizeStreamingFps(power_user.streaming_fps);
             const sw = new Stopwatch(getCurrentStreamingRenderInterval(streamingFps));
-            const timestamps = [];
+            let firstChunkAt = 0;
+            let lastChunkAt = 0;
             for await (const { text, swipes, logprobs, toolCalls, state } of this.generator()) {
                 const now = Date.now();
-                timestamps.push(now);
+                if (!this.chunkCount) firstChunkAt = now;
+                this.chunkCount++;
+                lastChunkAt = now;
                 if (!this.timeToFirstToken) {
                     this.timeToFirstToken = now - this.createdAt.getTime();
                 }
@@ -4834,8 +4862,9 @@ class StreamingProcessor {
                 sw.interval = getCurrentStreamingRenderInterval(streamingFps);
                 await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
             }
-            const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
-            console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
+            const seconds = (lastChunkAt - firstChunkAt) / 1000;
+            const rate = seconds > 0 ? (this.chunkCount / seconds).toFixed(2) : 'N/A';
+            console.warn(`Stream stats: ${this.chunkCount} chunks, ${seconds.toFixed(2)} seconds, rate: ${rate} chunks/s`);
         } catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
@@ -13230,11 +13259,14 @@ jQuery(async function () {
             return;
         }
 
-        const scrollIsAtBottom = Math.abs(chatElementScroll.scrollHeight - chatElementScroll.clientHeight - chatElementScroll.scrollTop) < 5;
+        // iOS rubber-band scrolling may take scrollTop past the bottom.
+        const remaining = chatElementScroll.scrollHeight - chatElementScroll.clientHeight - chatElementScroll.scrollTop;
+        const scrollIsAtBottom = streamingProcessor?.legacyIos ? remaining < 5 : Math.abs(remaining) < 5;
 
         // Resume autoscroll if the user scrolls to the bottom
         if (scrollLock && scrollIsAtBottom) {
             scrollLock = false;
+            streamingProcessor?.resumePreview();
         }
 
         // Cancel autoscroll if the user scrolls up

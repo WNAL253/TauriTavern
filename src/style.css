@@ -6001,6 +6001,13 @@ body:not(.caption) .mes_img_caption {
     }
 }
 
+/* Keep the chat tint, but avoid blurring the full scrolling surface on every
+   live update. Restore the user's normal backdrop once generation ends. */
+body.tt-legacy-ios-drawers[data-generating="true"] #chat {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
 /* Avoid recompositing a blurred, clipped surface over every live chat update on older iOS. */
 body.tt-legacy-ios-drawers[data-generating="true"] .drawer-content:is(.openDrawer, .closedDrawer) {
     -webkit-backdrop-filter: none;
