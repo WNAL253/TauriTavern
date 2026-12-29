@@ -15,3 +15,7 @@ function identity() {
 export function hostPlatform() { return identity().platform; }
 export function isMobileHost() { return identity().kind === 'mobile'; }
 export function isDesktopHost() { return identity().kind === 'desktop'; }
+
+export function isLegacyIosWebView() {
+    return hostPlatform() === 'ios' && !CSS.supports('transition-behavior', 'allow-discrete');
+}

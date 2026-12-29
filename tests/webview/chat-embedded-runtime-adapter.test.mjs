@@ -6,6 +6,7 @@ const { installFrontendSourceHandoff } = await importFrontend('tauri/main/adapte
 const { installChatEmbeddedRuntimeAdapters } = await importFrontend('tauri/main/adapters/embedded-runtime/chat-embedded-runtime-adapter.js');
 const { dropParkedManagedIframe, takeParkedManagedIframe } = await importFrontend('tauri/main/adapters/embedded-runtime/managed-iframe-parking-lot.js');
 const { createEmbeddedRuntimeManager } = await importFrontend('tauri/main/services/embedded-runtime/embedded-runtime-manager.js');
+const { resolveEmbeddedRuntimeProfile } = await importFrontend('tauri/main/services/embedded-runtime/embedded-runtime-profiles.js');
 
 const FRONTEND_SOURCE_HANDOFF_ATTRIBUTE = 'data-tt-frontend-source-handoff';
 
@@ -126,6 +127,40 @@ test('source handoff follows a late renderer replacement within the captured mes
         handle.dispose();
     }
 });
+
+test('late nested renderers on every message share the iframe budget and release removed blocks', async () => {
+    const chat = createChat();
+    const rows = Array.from({ length: 100 }, (_, index) => {
+        const row = document.createElement('div');
+        row.className = 'mes';
+        row.setAttribute('mesid', String(index));
+        chat.append(row);
+        return row;
+    });
+    const profile = { ...resolveEmbeddedRuntimeProfile('mobile-safe'), maxSoftParkedIframes: 0 };
+    const manager = createEmbeddedRuntimeManager({ profile, root: chat });
+    const adapter = installChatEmbeddedRuntimeAdapters({ manager });
+    try {
+        // Some renderers insert an already populated container after CHAT_LOADED.
+        for (const [index, row] of rows.entries()) {
+            const block = document.createElement('section');
+            block.append(createJsrMessage().wrapper);
+            if (index >= 95) block.append(createJsrMessage().wrapper);
+            row.append(block);
+        }
+        await nextTask();
+        manager.reconcile();
+        expect(chat.querySelectorAll('iframe').length).toBe(profile.maxActiveIframes);
+        expect(manager.getPerfSnapshot().registered).toBe(105);
+        for (const row of rows) row.replaceChildren();
+        await nextTask();
+        expect(manager.getPerfSnapshot().registered).toBe(0);
+    } finally {
+        adapter.dispose();
+        chat.replaceChildren();
+        manager.reconcile();
+    }
+}, 30_000);
 
 test('chat embedded-runtime adapter restores orphaned TH-render UI, parks iframe, and invalidates slot', async () => {
     const chat = createChat();

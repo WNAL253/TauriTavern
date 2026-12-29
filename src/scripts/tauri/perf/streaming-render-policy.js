@@ -2,6 +2,7 @@
 
 const DEFAULT_STREAMING_FPS = 30;
 const HIDDEN_MIN_INTERVAL_MS = 250;
+const LEGACY_IOS_PREVIEW_FPS = 12;
 
 /**
  * Validates the user-configured streaming FPS once per configured value: before a generation starts, or when a
@@ -38,14 +39,17 @@ export function getStreamingRenderInterval({ configuredFps, hidden }) {
 }
 
 /**
- * Reuse the background preview budget while an older iOS WebView paints a drawer over the chat.
- * Read the current state on each tick so closing the last drawer restores the configured FPS.
+ * Limit repeated Markdown parsing and layout on older WebViews. An open
+ * drawer reuses the background budget. Neither cap affects the final write.
  * @param {number} configuredFps Validated streaming FPS.
  */
 export function getCurrentStreamingRenderInterval(configuredFps) {
-    const covered = document.body?.classList.contains('tt-legacy-ios-drawers')
-        && document.getElementsByClassName('drawer-content openDrawer').length > 0;
-    return getStreamingRenderInterval({ configuredFps, hidden: document.hidden || Boolean(covered) });
+    const legacyIos = document.body?.classList.contains('tt-legacy-ios-drawers');
+    const covered = legacyIos && document.getElementsByClassName('drawer-content openDrawer').length > 0;
+    return getStreamingRenderInterval({
+        configuredFps: legacyIos ? Math.min(configuredFps, LEGACY_IOS_PREVIEW_FPS) : configuredFps,
+        hidden: document.hidden || Boolean(covered),
+    });
 }
 
 /**

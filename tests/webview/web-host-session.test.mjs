@@ -98,12 +98,50 @@ for (const identity of [HOSTS.windows, HOSTS.android]) {
     }, 30_000);
 }
 
+function emulateOlderIos(win) {
+    win.frameElement.style.cssText = 'width:428px;height:875px';
+    const supports = win.CSS.supports.bind(win.CSS);
+    win.CSS.supports = (...args) => !['transition-behavior', 'field-sizing'].includes(args[0]) && supports(...args);
+}
+
+test('entering delete mode keeps the reading position when iOS ignores preventScroll', async () => {
+    const { window, main, fixture, waitUntilComplete, failed, errors } = await openSession({ identity: HOSTS.ios }, emulateOlderIos);
+    const { document } = window;
+    const chat = document.getElementById('chat');
+    const records = fixture.chatFiles.get('review-chat').split('\n');
+    for (let i = 0; i < 40; i++) {
+        records.push(JSON.stringify({ name: 'Review', is_user: false, is_system: false, mes: ('A reply ' + i + '\n\n').repeat(8), extra: {} }));
+    }
+    fixture.chatFiles.set('review-chat', records.join('\n'));
+    await Promise.race([main.reloadCurrentChat(), failed]);
+    await waitUntilComplete();
+    // iOS 15 lays out all mounted rows, without content-visibility placeholder heights.
+    for (const row of chat.querySelectorAll('.mes')) row.style.contentVisibility = 'visible';
+    const settle = async () => {
+        for (let i = 0; i < 3; i++) await new Promise(resolve => window.requestAnimationFrame(resolve));
+    };
+    await settle();
+    chat.scrollTop = (chat.scrollHeight - chat.clientHeight) / 2;
+    await settle();
+    const before = chat.scrollTop;
+    expect(before).toBeGreaterThan(chat.clientHeight);
+    const focus = window.HTMLElement.prototype.focus;
+    window.HTMLElement.prototype.focus = function () { focus.call(this); };
+    document.getElementById('option_delete_mes').click();
+    await waitUntilComplete();
+    await settle();
+    expect(Math.abs(chat.scrollTop - before)).toBeLessThan(2);
+    const cancel = document.getElementById('dialogue_del_mes_cancel');
+    expect(document.activeElement === cancel).toBe(true);
+    const checkbox = chat.querySelector('.del_checkbox');
+    expect(checkbox.offsetHeight).toBeGreaterThan(0);
+    cancel.click();
+    expect(checkbox.offsetHeight).toBe(0);
+    expect(errors).toEqual([]);
+});
+
 test('older iOS keeps the streaming reply across API and user settings drawer switches', async () => {
-    const { window, main, load, failed, errors } = await openSession({ identity: HOSTS.ios }, win => {
-        win.frameElement.style.cssText = 'width:428px;height:875px';
-        const supports = win.CSS.supports.bind(win.CSS);
-        win.CSS.supports = (...args) => !['transition-behavior', 'field-sizing'].includes(args[0]) && supports(...args);
-    });
+    const { window, main, load, failed, errors } = await openSession({ identity: HOSTS.ios }, emulateOlderIos);
     const { eventSource, event_types } = await load('scripts/events.js');
     const { getCurrentStreamingRenderInterval } = await load('scripts/tauri/perf/streaming-render-policy.js');
     const { subscribeDrawerState } = await load('scripts/drawers.js');
@@ -138,12 +176,73 @@ test('older iOS keeps the streaming reply across API and user settings drawer sw
         ['user-settings-block', true, 'none', 250],
     ]);
     await toggle('user-settings-block');
-    expect(getCurrentStreamingRenderInterval(30)).toBe(1000 / 30);
+    expect(getCurrentStreamingRenderInterval(30)).toBe(1000 / 12);
+    expect(getCurrentStreamingRenderInterval(5)).toBe(200);
     expect(chunks.at(-1)).toBe('A replayed reply.');
     expect(main.chat.at(-1).mes).toBe('A replayed reply.');
     expect(document.querySelector('#chat .mes:last-child .mes_text').textContent.trim()).toBe('A replayed reply.');
     expect(errors).toEqual([]);
 }, 30_000);
+
+test('older iOS automatic mode releases offscreen pages and keeps a recoverable source', async () => {
+    const { window, load, close } = await createFrontend({ identity: HOSTS.ios });
+    onTestFinished(close);
+    emulateOlderIos(window);
+    const { resolveEmbeddedRuntimeProfile } = await load('tauri/main/services/embedded-runtime/embedded-runtime-profiles.js');
+    const { createManagedIframeSlot } = await load('tauri/main/adapters/embedded-runtime/managed-iframe-slot.js');
+    for (const profile of ['auto', 'mobile-safe']) {
+        const host = window.document.createElement('div');
+        const iframe = window.document.createElement('iframe');
+        iframe.srcdoc = '<p>Card</p>';
+        host.append(iframe);
+        window.document.body.append(host);
+        const slot = createManagedIframeSlot({
+            ...resolveEmbeddedRuntimeProfile(profile), host, id: 'card', kind: 'k', onSourceSettled() {},
+        });
+        slot.dehydrate('visibility');
+        expect(iframe.isConnected).toBe(profile !== 'auto');
+        slot.hydrate();
+        expect(host.querySelector('iframe')?.srcdoc).toBe('<p>Card</p>');
+        slot.dispose();
+    }
+});
+
+test('iOS diagnostics keep only a count snapshot across a WebContent restart', async () => {
+    const first = await createFrontend({ identity: HOSTS.ios });
+    onTestFinished(first.close);
+    const { document, __TT_DIAG_LOG__: log } = first.window;
+    const chat = document.getElementById('chat');
+    const message = document.createElement('div');
+    message.className = 'mes';
+    message.textContent = 'private chat body';
+    const slot = document.createElement('div');
+    slot.dataset.ttRuntimeSlotId = 'private slot';
+    slot.append(document.createElement('iframe'));
+    message.append(slot, document.createElement('iframe'));
+    chat.replaceChildren(message);
+    document.body.dataset.generating = 'true';
+    log.trackChat(chat);
+    log.push('WARN', 'large warning ' + 'x'.repeat(100000));
+    expect(log.getAllText().length).toBeLessThan(5000);
+    const panel = document.getElementById('tt-diag-panel');
+    log.open();
+    expect(panel.textContent).toContain('large warning');
+    expect(panel.textContent).toContain('聊天内iframe=2，其中受管理=1');
+    log.close();
+    expect(panel.textContent).not.toContain('large warning');
+    first.close();
+    const second = await createFrontend({ identity: HOSTS.ios });
+    onTestFinished(second.close);
+    const next = second.window.__TT_DIAG_LOG__;
+    expect(next.getAllText()).not.toContain('上次页面');
+    second.window.console.warn('[WKWebView] WebContent process terminated.');
+    expect(next.getAllText()).toContain('生成中=1');
+    expect(next.getAllText()).toContain('已挂载消息=1');
+    expect(next.getAllText()).toContain('聊天内iframe=2，其中受管理=1');
+    expect(next.getAllText()).not.toContain('private slot');
+    expect(next.getAllText()).not.toContain('private chat body');
+    expect(next.getAllText()).not.toContain('large warning');
+});
 
 test('Web Host stream reads replay an unacknowledged cursor and cancellation releases a blocked read', async () => {
     const { window, fixture, close } = await createFrontend();
