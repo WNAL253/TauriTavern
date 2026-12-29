@@ -29,6 +29,9 @@ import { formatAssistantErrorText, getUserFacingErrorMessage } from './ai-error-
  */
 
 const STREAM_FRAME_INTERVAL_MS = 10;
+// Timers may be suspended or starved while the WebView replays a burst.
+const MAX_PENDING_FRAME_CHARS = 16 * 1024;
+const MAX_PENDING_FRAMES = 64;
 const STREAM_RESPONSE_HEADERS = Object.freeze({
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
@@ -77,14 +80,20 @@ export function createErrorStreamResponse(chunk) {
  *   safeInvoke: TauriInvokeFn;
  *   streamId: string;
  *   onEvent: (event: GenerationStreamEvent) => void;
+ *   waitForCapacity?: () => Promise<void> | undefined;
  *   isClosed: () => boolean;
  * }} deps
  * @returns {Promise<'done' | 'cancelled' | 'closed'>}
  */
-export async function consumeGenerationStream({ safeInvoke, streamId, onEvent, isClosed }) {
+export async function consumeGenerationStream({ safeInvoke, streamId, onEvent, isClosed, waitForCapacity }) {
     let afterSeq = 0;
 
     while (!isClosed()) {
+        const drain = waitForCapacity?.();
+        if (drain) {
+            await drain;
+            if (isClosed()) return 'closed';
+        }
         /** @type {GenerationStreamReadResult} */
         let result;
         try {
@@ -188,6 +197,13 @@ export async function serveGenerationStream({
     let controllerRef = null;
     /** @type {string[]} */
     const pendingFrames = [];
+    let pendingChars = 0;
+    /** @type {(() => void) | undefined} */
+    let resume;
+    const releaseReader = () => {
+        resume?.();
+        resume = undefined;
+    };
 
     const flushFrames = () => {
         if (!controllerRef || pendingFrames.length === 0) {
@@ -196,6 +212,7 @@ export async function serveGenerationStream({
 
         const framed = pendingFrames.map((data) => encodeSseDataFrame(data)).join('');
         pendingFrames.length = 0;
+        pendingChars = 0;
         controllerRef.enqueue(encoder.encode(framed));
     };
 
@@ -231,6 +248,7 @@ export async function serveGenerationStream({
         }
 
         isClosed = true;
+        releaseReader();
 
         if (flushTimer !== null) {
             clearTimeout(flushTimer);
@@ -246,7 +264,12 @@ export async function serveGenerationStream({
             pendingFrames.push('[DONE]');
         }
 
-        flushFrames();
+        if (!controllerRef || streamError) {
+            pendingFrames.length = 0;
+            pendingChars = 0;
+        } else {
+            flushFrames();
+        }
 
         if (controllerRef) {
             try {
@@ -308,6 +331,7 @@ export async function serveGenerationStream({
                 }
 
                 pendingFrames.push(event.data);
+                pendingChars += event.data.length;
 
                 if (event.data === '[DONE]') {
                     sawDone = true;
@@ -316,7 +340,11 @@ export async function serveGenerationStream({
                 }
 
                 lifecycle.reportStreamChunk(event.data);
-                scheduleFlush();
+                if (pendingChars >= MAX_PENDING_FRAME_CHARS || pendingFrames.length >= MAX_PENDING_FRAMES) {
+                    flushFrames();
+                } else {
+                    scheduleFlush();
+                }
                 return;
             }
             case 'error': {
@@ -342,6 +370,12 @@ export async function serveGenerationStream({
                 streamId,
                 onEvent: onStreamEvent,
                 isClosed: () => isClosed,
+                // Stop issuing cursor reads while the SSE queue is full. The
+                // current native batch is delivered in full, including DONE.
+                waitForCapacity: () => {
+                    if (sawDone || (controllerRef?.desiredSize ?? 1) > 0) return;
+                    return new Promise(resolve => { resume = resolve; });
+                },
             });
             if (status === 'done') {
                 await closeStream({ appendDone: true });
@@ -376,7 +410,11 @@ export async function serveGenerationStream({
 
             void pumpStream();
         },
+        pull: releaseReader,
         async cancel() {
+            // reader.cancel() has already closed its controller. Enqueuing
+            // pending frames there would throw and skip close_generation_stream.
+            controllerRef = null;
             await closeStream({ cancelUpstream: true });
         },
     });

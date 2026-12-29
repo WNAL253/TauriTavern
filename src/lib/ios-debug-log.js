@@ -5,7 +5,7 @@
     if (globalThis.__TT_DIAG_LOG_INSTALLED__) return;
     globalThis.__TT_DIAG_LOG_INSTALLED__ = true;
 
-    const BUILD_TAG = 'ios15-chat-v5';
+    const BUILD_TAG = 'ios15-stream-v6';
     const MAX_ENTRIES = 160;
     const MAX_CHARS = 2048;
     const t0 = Date.now();
@@ -335,31 +335,41 @@
     }
 
     let trackingChat = false;
-    function trackChat(chat) {
+    function trackChat(chat, readStreamStats = () => null) {
         if (trackingChat) return;
         trackingChat = true;
         let lastScroll = -Infinity;
+        let lastTouchMove = -Infinity;
+        let lastSample = 0;
         const sample = () => {
+            const now = Date.now();
+            lastSample = now;
             const state = [
-                Date.now(), Number(document.hidden), Number(document.body.dataset.generating === 'true'),
-                Number(Date.now() - lastScroll < 3000), ...chatCounts(chat),
+                now, Number(document.hidden), Number(document.body.dataset.generating === 'true'),
+                Number(now - lastScroll < 3000), ...chatCounts(chat), Number(now - lastTouchMove < 3000),
+                ...(readStreamStats() ?? [0, 0, 0, 0]),
             ];
             try {
                 sessionStorage.setItem(sampleKey, state.join(','));
             } catch { /* Diagnostics must not interrupt chat when storage is full. */ }
         };
         chat.addEventListener('scroll', () => { lastScroll = Date.now(); }, { passive: true });
+        chat.addEventListener('touchmove', () => { lastTouchMove = Date.now(); }, { passive: true });
         new MutationObserver(sample).observe(document.body, { attributes: true, attributeFilter: ['data-generating'] });
         document.addEventListener('visibilitychange', sample);
-        setInterval(() => { if (!document.hidden) sample(); }, 3000);
+        setInterval(() => {
+            if (!document.hidden && (document.body.dataset.generating === 'true' || Date.now() - lastSample >= 3000)) sample();
+        }, 1000);
         sample();
     }
 
     function reportPreviousSample() {
-        if (!/^\d{13}(,[01]){3}(,\d{1,8}){5}$/.test(previousSample)) return;
+        if (!/^\d{13}(,[01]){3}(,\d{1,8}){5},[01](,\d{1,9}){3},[01]$/.test(previousSample)) return;
         const [at, hidden, generating, scrolling, ...counts] = previousSample.split(',');
+        const [touch, chunks, textLength, reasoningLength, deferred] = counts.slice(5);
         previousSample = null;
         pushLog('INFO', `[上次页面] 采样距今 ${Date.now() - Number(at)}ms，后台=${hidden}，生成中=${generating}，近3秒滚动=${scrolling}，${formatChatCounts(counts)}`);
+        pushLog('INFO', `[上次流式] 近3秒触摸滑动=${touch}，已收分块=${chunks}，正文长度=${textLength}，思考长度=${reasoningLength}，已暂停预览=${deferred}`);
     }
 
     // Intercept console.error and console.warn
