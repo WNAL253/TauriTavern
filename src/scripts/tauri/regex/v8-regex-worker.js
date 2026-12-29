@@ -1,5 +1,6 @@
 // @ts-check
 
+import '../../../lib/polyfill.js';
 import { planReplace } from './gated-replace.js';
 
 /**
@@ -13,7 +14,14 @@ export function applyV8RegexTasks(tasks, onScriptStart) {
         let text = task.text;
 
         for (const script of task.scripts) {
-            const replace = planReplace(text, new RegExp(script.pattern, script.flags));
+            let regex;
+            try {
+                regex = new RegExp(script.pattern, script.flags);
+            } catch (error) {
+                const detail = error instanceof Error ? error.message : String(error);
+                throw new Error(`Regex script "${script.scriptName || 'Unnamed regex script'}": ${detail}`);
+            }
+            const replace = planReplace(text, regex);
             if (replace === null) {
                 continue;
             }
