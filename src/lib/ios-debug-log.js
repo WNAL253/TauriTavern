@@ -5,7 +5,7 @@
     if (globalThis.__TT_DIAG_LOG_INSTALLED__) return;
     globalThis.__TT_DIAG_LOG_INSTALLED__ = true;
 
-    const BUILD_TAG = 'ios15-chat-v4';
+    const BUILD_TAG = 'ios15-chat-v5';
     const MAX_ENTRIES = 160;
     const MAX_CHARS = 2048;
     const t0 = Date.now();
@@ -159,6 +159,8 @@
             listEl.replaceChildren();
             if (isOpen) {
                 entries.forEach(renderEntry);
+                const chat = document.getElementById('chat');
+                if (chat && trackingChat) pushLog('INFO', `[当前页面] ${formatChatCounts(chatCounts(chat))}`);
                 const drawer = document.querySelector('#WorldInfo.openDrawer');
                 const list = drawer?.querySelector('#world_popup_entries_list');
                 if (list) {
@@ -315,17 +317,32 @@
         sessionStorage.removeItem(sampleKey);
     } catch { /* Storage can be disabled. */ }
 
+    function chatCounts(chat) {
+        const lot = document.getElementById('tt-embedded-runtime-iframe-parking-lot');
+        const frames = chat.getElementsByTagName('iframe');
+        let managed = 0;
+        for (const frame of frames) {
+            if (frame.closest('[data-tt-runtime-slot-id]')) managed++;
+        }
+        return [
+            chat.getElementsByClassName('mes').length, document.getElementsByTagName('iframe').length,
+            lot?.getElementsByTagName('iframe').length ?? 0, frames.length, managed,
+        ];
+    }
+
+    function formatChatCounts([messages, frames, parked, inChat, managed]) {
+        return `已挂载消息=${messages}，iframe总数=${frames}，隐藏暂存=${parked}，聊天内iframe=${inChat}，其中受管理=${managed}`;
+    }
+
     let trackingChat = false;
     function trackChat(chat) {
         if (trackingChat) return;
         trackingChat = true;
         let lastScroll = -Infinity;
         const sample = () => {
-            const lot = document.getElementById('tt-embedded-runtime-iframe-parking-lot');
             const state = [
                 Date.now(), Number(document.hidden), Number(document.body.dataset.generating === 'true'),
-                Number(Date.now() - lastScroll < 3000), chat.getElementsByClassName('mes').length,
-                document.getElementsByTagName('iframe').length, lot?.getElementsByTagName('iframe').length ?? 0,
+                Number(Date.now() - lastScroll < 3000), ...chatCounts(chat),
             ];
             try {
                 sessionStorage.setItem(sampleKey, state.join(','));
@@ -339,10 +356,10 @@
     }
 
     function reportPreviousSample() {
-        if (!/^\d{13}(,[01]){3}(,\d{1,8}){3}$/.test(previousSample)) return;
-        const [at, hidden, generating, scrolling, messages, frames, parked] = previousSample.split(',');
+        if (!/^\d{13}(,[01]){3}(,\d{1,8}){5}$/.test(previousSample)) return;
+        const [at, hidden, generating, scrolling, ...counts] = previousSample.split(',');
         previousSample = null;
-        pushLog('INFO', `[上次页面] 采样距今 ${Date.now() - Number(at)}ms，后台=${hidden}，生成中=${generating}，近3秒滚动=${scrolling}，已挂载消息=${messages}，iframe总数=${frames}，隐藏暂存=${parked}`);
+        pushLog('INFO', `[上次页面] 采样距今 ${Date.now() - Number(at)}ms，后台=${hidden}，生成中=${generating}，近3秒滚动=${scrolling}，${formatChatCounts(counts)}`);
     }
 
     // Intercept console.error and console.warn

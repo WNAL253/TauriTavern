@@ -215,6 +215,10 @@ test('iOS diagnostics keep only a count snapshot across a WebContent restart', a
     const message = document.createElement('div');
     message.className = 'mes';
     message.textContent = 'private chat body';
+    const slot = document.createElement('div');
+    slot.dataset.ttRuntimeSlotId = 'private slot';
+    slot.append(document.createElement('iframe'));
+    message.append(slot, document.createElement('iframe'));
     chat.replaceChildren(message);
     document.body.dataset.generating = 'true';
     log.trackChat(chat);
@@ -223,6 +227,7 @@ test('iOS diagnostics keep only a count snapshot across a WebContent restart', a
     const panel = document.getElementById('tt-diag-panel');
     log.open();
     expect(panel.textContent).toContain('large warning');
+    expect(panel.textContent).toContain('聊天内iframe=2，其中受管理=1');
     log.close();
     expect(panel.textContent).not.toContain('large warning');
     first.close();
@@ -233,6 +238,8 @@ test('iOS diagnostics keep only a count snapshot across a WebContent restart', a
     second.window.console.warn('[WKWebView] WebContent process terminated.');
     expect(next.getAllText()).toContain('生成中=1');
     expect(next.getAllText()).toContain('已挂载消息=1');
+    expect(next.getAllText()).toContain('聊天内iframe=2，其中受管理=1');
+    expect(next.getAllText()).not.toContain('private slot');
     expect(next.getAllText()).not.toContain('private chat body');
     expect(next.getAllText()).not.toContain('large warning');
 });

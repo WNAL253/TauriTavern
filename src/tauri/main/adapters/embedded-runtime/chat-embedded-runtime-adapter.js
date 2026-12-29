@@ -221,10 +221,11 @@ export function installChatEmbeddedRuntimeAdapters({ manager }) {
                 if (!(removedNode instanceof HTMLElement)) {
                     continue;
                 }
-                if (removedNode.dataset.ttRuntimeMoving === '1') {
+                if (removedNode.dataset.ttRuntimeMoving === '1' || chat.contains(removedNode)) {
                     continue;
                 }
-                if (removedNode.matches(SLOT_ID_SELECTOR) || removedNode.classList.contains('mes')) {
+                // A renderer can replace an entire section containing several slots.
+                if (removedNode.matches(SLOT_ID_SELECTOR) || removedNode.childElementCount) {
                     unregisterSlotsInSubtree(manager, removedNode);
                 }
             }
@@ -232,7 +233,7 @@ export function installChatEmbeddedRuntimeAdapters({ manager }) {
 
         for (const record of records) {
             for (const addedNode of record.addedNodes) {
-                if (!(addedNode instanceof Element)) {
+                if (!(addedNode instanceof Element) || !chat.contains(addedNode)) {
                     continue;
                 }
                 if (addedNode instanceof HTMLElement && addedNode.dataset.ttRuntimeMoving === '1') {
@@ -254,10 +255,10 @@ export function installChatEmbeddedRuntimeAdapters({ manager }) {
                     continue;
                 }
 
-                for (const adapter of adapters) {
-                    if (addedNode.matches(adapter.hostSelector) && addedNode instanceof HTMLElement) {
-                        adapter.registerHost(manager, addedNode);
-                    }
+                // MutationObserver reports only the inserted root for a prebuilt subtree.
+                // Limit scans to new content with frames, never the whole chat on each token.
+                if (addedNode.childElementCount && addedNode.querySelector('iframe')) {
+                    scanForHosts(manager, addedNode, adapters);
                 }
             }
         }
