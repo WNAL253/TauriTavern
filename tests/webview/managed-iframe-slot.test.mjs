@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from '@rstest/core';
+import { afterEach, expect, rs, test } from '@rstest/core';
 import { importFrontend } from '../helpers/frontend.mjs';
 
 const { createManagedIframeSlot } = await importFrontend('tauri/main/adapters/embedded-runtime/managed-iframe-slot.js');
@@ -26,6 +26,27 @@ function create(attributes = { srcdoc: '<p>runtime</p>' }, maxSoftParkedIframes 
 }
 
 const read = async url => (await fetch(url)).text();
+
+test('idle parked frames expire without another scroll and remain restorable', () => {
+    rs.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+        const { host, iframe, slot } = create({ srcdoc: '<p>runtime</p>' }, 2);
+        slot.dehydrate('visibility');
+        expect(iframe.isConnected).toBe(true);
+        rs.advanceTimersByTime(500);
+        slot.hydrate();
+        slot.dehydrate('visibility');
+        rs.advanceTimersByTime(500);
+        expect(iframe.isConnected).toBe(true);
+        rs.advanceTimersByTime(500);
+        expect(iframe.isConnected).toBe(false);
+        slot.hydrate();
+        expect(host.querySelector('iframe')).toBe(iframe);
+        expect(iframe.srcdoc).toBe('<p>runtime</p>');
+    } finally {
+        rs.useRealTimers();
+    }
+});
 
 test('managed iframe slot: budget park preserves height and restores the parked element', () => {
     const { host, iframe, slot } = create({ srcdoc: '<p>runtime</p>' }, 2);

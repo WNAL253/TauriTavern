@@ -1,6 +1,6 @@
 // @ts-check
 
-import { isMobileHost } from '../../../../scripts/util/host-identity.js';
+import { isLegacyIosWebView, isMobileHost } from '../../../../scripts/util/host-identity.js';
 
 import {
     EMBEDDED_RUNTIME_PROFILE_AUTO,
@@ -47,6 +47,15 @@ const MOBILE_SAFE_PROFILE = Object.freeze({
     threshold: 0,
 });
 
+// A hidden attached iframe still runs a page. Keep the restorable source and
+// measured placeholder instead, with a smaller prefetch area on old WebKit.
+const LEGACY_IOS_AUTO_PROFILE = Object.freeze({
+    ...MOBILE_SAFE_PROFILE,
+    maxSoftParkedIframes: 0,
+    softParkTtlMs: 0,
+    rootMargin: '300px 0px',
+});
+
 export const EMBEDDED_RUNTIME_PROFILES = Object.freeze({
     compat: COMPAT_PROFILE,
     'mobile-safe': MOBILE_SAFE_PROFILE,
@@ -72,7 +81,7 @@ export function resolveEmbeddedRuntimeProfile(profileName) {
     }
 
     if (isMobileHost()) {
-        return MOBILE_SAFE_PROFILE;
+        return isLegacyIosWebView() ? LEGACY_IOS_AUTO_PROFILE : MOBILE_SAFE_PROFILE;
     }
 
     return COMPAT_PROFILE;

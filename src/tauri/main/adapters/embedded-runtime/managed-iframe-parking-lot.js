@@ -16,11 +16,8 @@ const LOT_ID = 'tt-embedded-runtime-iframe-parking-lot';
 /** @type {HTMLDivElement | null} */
 let lot = null;
 
-/** @type {Map<string, { iframe: HTMLIFrameElement; parkedAt: number }>} */
+/** @type {Map<string, { iframe: HTMLIFrameElement; expiresAt: number; timer: number | undefined }>} */
 const parkedById = new Map();
-
-let lastMaxIframes = 0;
-let lastTtlMs = 0;
 
 function nowMs() {
     return globalThis.performance?.now?.() ?? Date.now();
@@ -56,34 +53,6 @@ function requireLot() {
 }
 
 /**
- * @param {number} maxIframes
- * @param {number} ttlMs
- */
-function evictIfNeeded(maxIframes, ttlMs) {
-    const now = nowMs();
-    if (ttlMs > 0) {
-        for (const [id, entry] of parkedById.entries()) {
-            if (now - entry.parkedAt <= ttlMs) {
-                continue;
-            }
-            dropParkedManagedIframe(id);
-        }
-    }
-
-    if (!(maxIframes > 0) || parkedById.size <= maxIframes) {
-        return;
-    }
-
-    const victims = [...parkedById.entries()]
-        .sort((a, b) => a[1].parkedAt - b[1].parkedAt)
-        .slice(0, parkedById.size - maxIframes);
-
-    for (const [id] of victims) {
-        dropParkedManagedIframe(id);
-    }
-}
-
-/**
  * Parks an iframe instance under a stable runtime id.
  *
  * @param {object} options
@@ -97,17 +66,25 @@ export function parkManagedIframe({ id, iframe, maxIframes, ttlMs }) {
         throw new Error(`parkManagedIframe(${id}): iframe must be an HTMLIFrameElement`);
     }
 
-    lastMaxIframes = maxIframes;
-    lastTtlMs = ttlMs;
-
     const existing = parkedById.get(id);
-    if (existing && existing.iframe !== iframe) {
+    if (existing?.iframe === iframe) {
+        window.clearTimeout(existing.timer);
+        parkedById.delete(id);
+    } else if (existing) {
         dropParkedManagedIframe(id);
     }
 
     requireLot().append(iframe);
-    parkedById.set(id, { iframe, parkedAt: nowMs() });
-    evictIfNeeded(maxIframes, ttlMs);
+    // Expire even when scrolling stops. Map insertion order is the eviction order.
+    const expiresAt = ttlMs > 0 ? nowMs() + ttlMs : Infinity;
+    const timer = ttlMs > 0 ? window.setTimeout(() => dropParkedManagedIframe(id), ttlMs) : undefined;
+    parkedById.set(id, { iframe, expiresAt, timer });
+    if (maxIframes > 0) {
+        for (const oldest of parkedById.keys()) {
+            if (parkedById.size <= maxIframes) break;
+            dropParkedManagedIframe(oldest);
+        }
+    }
 }
 
 /**
@@ -116,13 +93,16 @@ export function parkManagedIframe({ id, iframe, maxIframes, ttlMs }) {
  * @returns {HTMLIFrameElement | null}
  */
 export function takeParkedManagedIframe(id) {
-    if (lastMaxIframes || lastTtlMs) {
-        evictIfNeeded(lastMaxIframes, lastTtlMs);
-    }
     const entry = parkedById.get(id);
     if (!entry) {
         return null;
     }
+    // Background WebViews can suspend timers until after the next interaction.
+    if (nowMs() >= entry.expiresAt) {
+        dropParkedManagedIframe(id);
+        return null;
+    }
+    window.clearTimeout(entry.timer);
     parkedById.delete(id);
     return entry.iframe;
 }
@@ -141,6 +121,7 @@ export function dropParkedManagedIframe(id) {
     if (!entry) {
         return;
     }
+    window.clearTimeout(entry.timer);
     // An upstream renderer may already have moved the element out of the lot.
     if (lot?.contains(entry.iframe)) entry.iframe.remove();
     parkedById.delete(id);

@@ -1,5 +1,5 @@
 import { getPageForItem, initPagination } from './scripts/pagination.js';
-import { hostPlatform, isMobileHost } from './scripts/util/host-identity.js';
+import { hostPlatform, isLegacyIosWebView, isMobileHost } from './scripts/util/host-identity.js';
 import {
     showdown,
     moment,
@@ -1256,8 +1256,9 @@ async function firstLoadInit() {
         syncMobileImmersiveFullscreenUi();
         initKeyboard();
         // Older WKWebViews cannot transition display when a drawer opens over a live chat.
-        document.body.classList.toggle('tt-legacy-ios-drawers',
-            hostPlatform() === 'ios' && !CSS.supports('transition-behavior', 'allow-discrete'));
+        const legacyIos = isLegacyIosWebView();
+        document.body.classList.toggle('tt-legacy-ios-drawers', legacyIos);
+        if (legacyIos) globalThis.__TT_DIAG_LOG__?.trackChat?.(chatElement[0]);
         initDrawers();
         initDynamicStyles();
         initTags();
@@ -9852,7 +9853,9 @@ function openMessageDelete(fromSlashCommand) {
         $('#dialogue_del_mes').css('display', 'block');
         $('#send_form').css('display', 'none');
         syncMountedDeleteState(chatSurface.getMountedMessageIds());
-        const target = chatElement[0].querySelector('.del_checkbox') ?? document.getElementById('dialogue_del_mes_cancel');
+        // iOS 15 can scroll to a focused checkbox despite preventScroll. Keep focus outside the scrollport.
+        const cancel = document.getElementById('dialogue_del_mes_cancel');
+        const target = isLegacyIosWebView() ? cancel : chatElement[0].querySelector('.del_checkbox') ?? cancel;
         target.focus({ preventScroll: true });
     } else {
         console.debug(`

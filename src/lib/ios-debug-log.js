@@ -5,8 +5,9 @@
     if (globalThis.__TT_DIAG_LOG_INSTALLED__) return;
     globalThis.__TT_DIAG_LOG_INSTALLED__ = true;
 
-    const BUILD_TAG = 'ios15-wi-v3';
-    const MAX_ENTRIES = 400;
+    const BUILD_TAG = 'ios15-chat-v4';
+    const MAX_ENTRIES = 160;
+    const MAX_CHARS = 2048;
     const t0 = Date.now();
     const entries = [];
     let errorCount = 0;
@@ -17,6 +18,12 @@
     let listEl = null;
     let statusEl = null;
 
+    function limit(text) {
+        if (text.length <= MAX_CHARS) return text;
+        // A substring can retain its entire backing string. Copy only the bounded prefix.
+        return text.slice(0, MAX_CHARS).split('').join('') + '…';
+    }
+
     function fmtArg(arg) {
         if (arg === undefined) return 'undefined';
         if (arg === null) return 'null';
@@ -24,27 +31,34 @@
             const stack = arg.stack ? '\n' + String(arg.stack) : '';
             return `${arg.name || 'Error'}: ${arg.message || ''}${stack}`;
         }
-        if (typeof arg === 'string') return arg;
+        if (typeof arg === 'string') return limit(arg);
         if (typeof arg === 'number' || typeof arg === 'boolean') return String(arg);
         try {
-            const seen = new WeakSet();
-            return JSON.stringify(arg, function (_, value) {
-                if (value instanceof Error) {
-                    return { name: value.name, message: value.message, stack: value.stack };
-                }
-                if (typeof value === 'object' && value !== null) {
-                    if (seen.has(value)) return '[Circular]';
-                    seen.add(value);
-                }
-                return value;
-            });
-        } catch {
-            try {
-                return String(arg);
-            } catch {
-                return '[Unserializable]';
+            // Never traverse full chat objects, typed arrays or extension object graphs.
+            if (Array.isArray(arg)) return `Array(${arg.length})`;
+            if (ArrayBuffer.isView(arg)) return `Buffer(${arg.byteLength} bytes)`;
+            if (typeof arg !== 'object') return String(arg);
+            const fields = [];
+            for (const key in arg) {
+                if (!Object.prototype.hasOwnProperty.call(arg, key)) continue;
+                const value = Object.getOwnPropertyDescriptor(arg, key)?.value;
+                const preview = value && typeof value === 'object' ? '[Object]' : limit(String(value));
+                fields.push(limit(key) + '=' + preview);
+                if (fields.length === 8) break;
             }
+            return limit('{' + fields.join(', ') + '}');
+        } catch {
+            return '[Unserializable]';
         }
+    }
+
+    function fmtArgs(args) {
+        let text = '';
+        for (const arg of args) {
+            text += (text ? ' ' : '') + fmtArg(arg);
+            if (text.length >= MAX_CHARS) break;
+        }
+        return limit(text);
     }
 
     function updateBadge() {
@@ -71,14 +85,11 @@
             : (entry.level === 'WARN' ? '#fcd34d' : '#d4d4d8');
         row.textContent = entry.line;
         listEl.appendChild(row);
-        if (isOpen) {
-            listEl.scrollTop = listEl.scrollHeight;
-        }
     }
 
     function pushLog(level, message) {
         const dt = Date.now() - t0;
-        const line = `[+${dt}ms][${level}] ${message}`;
+        const line = `[+${dt}ms][${level}] ${limit(String(message))}`;
         const entry = { level, line };
         entries.push(entry);
         if (entries.length > MAX_ENTRIES) {
@@ -89,7 +100,10 @@
         }
         if (level === 'ERR') errorCount++;
         else if (level === 'WARN') warnCount++;
-        renderEntry(entry);
+        if (isOpen && listEl) {
+            renderEntry(entry);
+            listEl.scrollTop = listEl.scrollHeight;
+        }
         updateBadge();
     }
 
@@ -138,10 +152,13 @@
     }
 
     function setOpen(nextOpen) {
+        if (isOpen === !!nextOpen) return;
         isOpen = !!nextOpen;
         if (panelEl) {
             panelEl.style.display = isOpen ? 'flex' : 'none';
-            if (isOpen && listEl) {
+            listEl.replaceChildren();
+            if (isOpen) {
+                entries.forEach(renderEntry);
                 const drawer = document.querySelector('#WorldInfo.openDrawer');
                 const list = drawer?.querySelector('#world_popup_entries_list');
                 if (list) {
@@ -261,10 +278,6 @@
             'user-select:text',
         ].join(';');
 
-        for (const entry of entries) {
-            renderEntry(entry);
-        }
-
         panelEl.appendChild(bar);
         panelEl.appendChild(listEl);
         document.body.appendChild(pillEl);
@@ -293,18 +306,60 @@
         pushLog('INFO', `RegExp.name=${RegExp.name} sameAsNative=${RegExp === NativeRE} | ${probe}`);
     }
 
+    // WebContent termination cannot run page cleanup. Keep one small sample,
+    // never message text, URLs, character names, request bodies or console output.
+    const sampleKey = 'tt:ios15:chat-sample';
+    let previousSample;
+    try {
+        previousSample = sessionStorage.getItem(sampleKey);
+        sessionStorage.removeItem(sampleKey);
+    } catch { /* Storage can be disabled. */ }
+
+    let trackingChat = false;
+    function trackChat(chat) {
+        if (trackingChat) return;
+        trackingChat = true;
+        let lastScroll = -Infinity;
+        const sample = () => {
+            const lot = document.getElementById('tt-embedded-runtime-iframe-parking-lot');
+            const state = [
+                Date.now(), Number(document.hidden), Number(document.body.dataset.generating === 'true'),
+                Number(Date.now() - lastScroll < 3000), chat.getElementsByClassName('mes').length,
+                document.getElementsByTagName('iframe').length, lot?.getElementsByTagName('iframe').length ?? 0,
+            ];
+            try {
+                sessionStorage.setItem(sampleKey, state.join(','));
+            } catch { /* Diagnostics must not interrupt chat when storage is full. */ }
+        };
+        chat.addEventListener('scroll', () => { lastScroll = Date.now(); }, { passive: true });
+        new MutationObserver(sample).observe(document.body, { attributes: true, attributeFilter: ['data-generating'] });
+        document.addEventListener('visibilitychange', sample);
+        setInterval(() => { if (!document.hidden) sample(); }, 3000);
+        sample();
+    }
+
+    function reportPreviousSample() {
+        if (!/^\d{13}(,[01]){3}(,\d{1,8}){3}$/.test(previousSample)) return;
+        const [at, hidden, generating, scrolling, messages, frames, parked] = previousSample.split(',');
+        previousSample = null;
+        pushLog('INFO', `[上次页面] 采样距今 ${Date.now() - Number(at)}ms，后台=${hidden}，生成中=${generating}，近3秒滚动=${scrolling}，已挂载消息=${messages}，iframe总数=${frames}，隐藏暂存=${parked}`);
+    }
+
     // Intercept console.error and console.warn
     const origError = console.error.bind(console);
     const origWarn = console.warn.bind(console);
     console.error = function (...args) {
         try {
-            pushLog('ERR', args.map(fmtArg).join(' '));
+            pushLog('ERR', fmtArgs(args));
         } catch { /* ignore */ }
         return origError(...args);
     };
     console.warn = function (...args) {
         try {
-            pushLog('WARN', args.map(fmtArg).join(' '));
+            pushLog('WARN', fmtArgs(args));
+            if (typeof args[0] === 'string' && args[0].startsWith('[WKWebView] WebContent process terminated.')) {
+                reportPreviousSample();
+            }
         } catch { /* ignore */ }
         return origWarn(...args);
     };
@@ -325,6 +380,7 @@
 
     globalThis.__TT_DIAG_LOG__ = {
         push: pushLog,
+        trackChat,
         getAllText,
         open: () => setOpen(true),
         close: () => setOpen(false),
