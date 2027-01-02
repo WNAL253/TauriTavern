@@ -496,6 +496,201 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
         return { innerCaptureCount: count, namedGroupNames };
     }
 
+    function estimateLookbehindWindow(innerSource) {
+        const len = innerSource.length;
+        let pos = 0;
+        let hasCaret = false;
+        let hasWordBoundary = false;
+        let bailed = false;
+
+        function parseDisjunction() {
+            let minU = Infinity;
+            let maxU = 0;
+            for (;;) {
+                const alt = parseAlternative();
+                if (alt.min < minU) minU = alt.min;
+                if (alt.max > maxU) maxU = alt.max;
+                if (pos < len && innerSource[pos] === '|') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+            return { min: minU === Infinity ? 0 : minU, max: maxU };
+        }
+
+        function parseAlternative() {
+            let sumMin = 0;
+            let sumMax = 0;
+            while (pos < len && !bailed) {
+                const ch = innerSource[pos];
+                if (ch === '|' || ch === ')') break;
+                const atom = parseAtom();
+                const q = parseQuantifier(atom.min, atom.max);
+                sumMin += q.min;
+                sumMax = (sumMax === Infinity || q.max === Infinity || sumMax + q.max > 4096)
+                    ? Infinity
+                    : (sumMax + q.max);
+            }
+            return { min: sumMin, max: sumMax };
+        }
+
+        function parseAtom() {
+            const ch = innerSource[pos];
+            if (ch === '^') {
+                pos++;
+                hasCaret = true;
+                bailed = true;
+                return { min: 0, max: Infinity };
+            }
+            if (ch === '$') {
+                pos++;
+                return { min: 0, max: 0 };
+            }
+            if (ch === '.') {
+                pos++;
+                return { min: 1, max: 2 };
+            }
+            if (ch === '\\') {
+                pos++;
+                if (pos >= len) return { min: 1, max: 2 };
+                const esc = innerSource[pos++];
+                if (esc === 'b' || esc === 'B') {
+                    hasWordBoundary = true;
+                    return { min: 0, max: 0 };
+                }
+                if ((esc >= '1' && esc <= '9') || esc === 'k') {
+                    bailed = true;
+                    return { min: 0, max: Infinity };
+                }
+                if (esc === 'x') {
+                    pos = Math.min(len, pos + 2);
+                    return { min: 1, max: 1 };
+                }
+                if (esc === 'u') {
+                    if (innerSource[pos] === '{') {
+                        const close = innerSource.indexOf('}', pos);
+                        pos = close === -1 ? len : close + 1;
+                    } else {
+                        pos = Math.min(len, pos + 4);
+                    }
+                    return { min: 1, max: 2 };
+                }
+                if ((esc === 'p' || esc === 'P') && innerSource[pos] === '{') {
+                    const close = innerSource.indexOf('}', pos);
+                    pos = close === -1 ? len : close + 1;
+                    return { min: 1, max: 2 };
+                }
+                if (esc === 'c') {
+                    pos = Math.min(len, pos + 1);
+                    return { min: 1, max: 1 };
+                }
+                return { min: 1, max: 2 };
+            }
+            if (ch === '[') {
+                pos++;
+                while (pos < len && innerSource[pos] !== ']') {
+                    pos += innerSource[pos] === '\\' ? 2 : 1;
+                }
+                if (pos < len) pos++;
+                return { min: 1, max: 2 };
+            }
+            if (ch === '(') {
+                pos++;
+                if (innerSource[pos] === '?') {
+                    const m1 = innerSource[pos + 1];
+                    const m2 = innerSource[pos + 2];
+                    if (m1 === ':') {
+                        pos += 2;
+                    } else if (m1 === '=' || m1 === '!' || (m1 === '<' && (m2 === '=' || m2 === '!'))) {
+                        bailed = true;
+                        return { min: 0, max: Infinity };
+                    } else if (m1 === '<') {
+                        const gt = innerSource.indexOf('>', pos + 2);
+                        if (gt === -1) { bailed = true; return { min: 0, max: Infinity }; }
+                        pos = gt + 1;
+                    } else {
+                        bailed = true;
+                        return { min: 0, max: Infinity };
+                    }
+                }
+                const inner = parseDisjunction();
+                if (innerSource[pos] === ')') pos++;
+                return inner;
+            }
+            const c0 = innerSource.charCodeAt(pos);
+            if (c0 >= 0xd800 && c0 <= 0xdbff && pos + 1 < len) {
+                const c1 = innerSource.charCodeAt(pos + 1);
+                if (c1 >= 0xdc00 && c1 <= 0xdfff) {
+                    pos += 2;
+                    return { min: 1, max: 2 };
+                }
+            }
+            pos++;
+            return { min: 1, max: 2 };
+        }
+
+        function parseQuantifier(aMin, aMax) {
+            if (pos >= len) return { min: aMin, max: aMax };
+            const ch = innerSource[pos];
+            let qMin = aMin;
+            let qMax = aMax;
+            if (ch === '*') {
+                pos++;
+                qMin = 0;
+                qMax = Infinity;
+            } else if (ch === '+') {
+                pos++;
+                qMin = aMin;
+                qMax = Infinity;
+            } else if (ch === '?') {
+                pos++;
+                qMin = 0;
+                qMax = aMax;
+            } else if (ch === '{') {
+                let p = pos + 1;
+                while (p < len && innerSource[p] >= '0' && innerSource[p] <= '9') p++;
+                if (p > pos + 1 && p < len && (innerSource[p] === '}' || innerSource[p] === ',')) {
+                    const n = Number(innerSource.slice(pos + 1, p));
+                    if (innerSource[p] === '}') {
+                        pos = p + 1;
+                        qMin = aMin * n;
+                        qMax = aMax === Infinity ? Infinity : aMax * n;
+                    } else {
+                        let p2 = p + 1;
+                        while (p2 < len && innerSource[p2] >= '0' && innerSource[p2] <= '9') p2++;
+                        if (p2 < len && innerSource[p2] === '}') {
+                            const m = p2 === p + 1 ? Infinity : Number(innerSource.slice(p + 1, p2));
+                            pos = p2 + 1;
+                            qMin = aMin * n;
+                            qMax = (m === Infinity || aMax === Infinity) ? Infinity : aMax * m;
+                        } else {
+                            return { min: aMin, max: aMax };
+                        }
+                    }
+                } else {
+                    return { min: aMin, max: aMax };
+                }
+            } else {
+                return { min: aMin, max: aMax };
+            }
+            if (pos < len && innerSource[pos] === '?') pos++;
+            if (qMax > 4096) qMax = Infinity;
+            return { min: qMin, max: qMax };
+        }
+
+        const res = parseDisjunction();
+        if (bailed || hasCaret || pos !== len || res.max === Infinity) {
+            return { minUnits: 0, maxUnits: Infinity, canForwardSeek: false };
+        }
+        const windowUnits = res.max + (hasWordBoundary ? 2 : 0);
+        return {
+            minUnits: res.min,
+            maxUnits: windowUnits,
+            canForwardSeek: !hasWordBoundary && windowUnits < Infinity,
+        };
+    }
+
     function splitTopLevelAlternations(pattern) {
         const branches = [];
         let depth = 0;
@@ -664,6 +859,7 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                     syntheticGroups.add(newGroupCount);
                     const lbIdx = lookbehinds.length;
                     const innerInfo = scanInnerCaptures(innerSource);
+                    const winInfo = estimateLookbehindWindow(innerSource);
                     for (let n = 0; n < innerInfo.namedGroupNames.length; n++) {
                         allNamedGroupNames.push(innerInfo.namedGroupNames[n]);
                     }
@@ -673,6 +869,9 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                         innerSource,
                         innerCaptureCount: innerInfo.innerCaptureCount,
                         namedGroupNames: innerInfo.namedGroupNames,
+                        minUnits: winInfo.minUnits,
+                        maxUnits: winInfo.maxUnits,
+                        canForwardSeek: winInfo.canForwardSeek,
                     });
                     for (let cIdx = 1; cIdx <= innerInfo.innerCaptureCount; cIdx++) {
                         origGroupCount += 1;
@@ -797,8 +996,38 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                     syntheticGroupIndex: lb.syntheticGroupIndex,
                     negated: lb.negated,
                     namedGroupNames: lb.namedGroupNames,
+                    minUnits: lb.minUnits,
+                    maxUnits: lb.maxUnits,
                     lbRegex: compileInnerLookbehind(lb.innerSource, lbFlags),
                 }));
+                this._leadSeek = null;
+                this._leadLb = null;
+                this._pureAtomSplitSeek = null;
+                if (!this._branchMeta
+                    && compiled.strippedSource.startsWith('()')
+                    && compiled.lookbehinds.length > 0
+                    && compiled.lookbehinds[0].syntheticGroupIndex === 1
+                    && !compiled.lookbehinds[0].negated
+                    && compiled.lookbehinds[0].canForwardSeek
+                    && compiled.lookbehinds[0].innerSource.indexOf('(?<=') === -1
+                    && compiled.lookbehinds[0].innerSource.indexOf('(?<!') === -1) {
+                    try {
+                        const seekFlags = normalizeFlags(lbFlags.replace(/d/g, '') + 'g');
+                        this._leadSeek = new BaseRegExp(compiled.lookbehinds[0].innerSource, seekFlags);
+                        this._leadLb = this._lookbehinds[0];
+                        if (compiled.strippedSource === '()'
+                            && compiled.lookbehinds.length === 1
+                            && this._totalOrigGroups === 0
+                            && compiled.lookbehinds[0].minUnits === 1
+                            && compiled.lookbehinds[0].maxUnits === 2) {
+                            this._pureAtomSplitSeek = new BaseRegExp(compiled.lookbehinds[0].innerSource, seekFlags);
+                        }
+                    } catch {
+                        this._leadSeek = null;
+                        this._leadLb = null;
+                        this._pureAtomSplitSeek = null;
+                    }
+                }
             }
 
             static get [Symbol.species]() {
@@ -821,6 +1050,62 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
 
             test(input) {
                 return this.exec(input) !== null;
+            }
+
+            [Symbol.split](string, limit) {
+                const S = String(string);
+                const lim = limit === undefined ? 0xffffffff : (limit >>> 0);
+                if (lim === 0) return [];
+                if (S.length === 0) {
+                    const emptyCheck = new PatchedRegExp(this._origSource, this._origFlags.replace(/[gy]/g, ''));
+                    return emptyCheck.exec(S) !== null ? [] : [''];
+                }
+                if (this._pureAtomSplitSeek) {
+                    const seek = this._pureAtomSplitSeek;
+                    seek.lastIndex = 0;
+                    const A = [];
+                    let p = 0;
+                    for (let m = seek.exec(S); m !== null; m = seek.exec(S)) {
+                        const splitPos = m.index + m[0].length;
+                        if (splitPos === 0) continue;
+                        if (splitPos >= S.length) break;
+                        if (splitPos > p) {
+                            A.push(S.slice(p, splitPos));
+                            if (A.length === lim) return A;
+                            p = splitPos;
+                        }
+                    }
+                    A.push(S.slice(p));
+                    return A;
+                }
+                const searchFlags = normalizeFlags(this._origFlags.replace(/y/g, '') + 'g');
+                const searcher = new PatchedRegExp(this._origSource, searchFlags);
+                const A = [];
+                let p = 0;
+                let q = 0;
+                while (q < S.length) {
+                    searcher.lastIndex = q;
+                    const z = searcher.exec(S);
+                    if (z === null || z.index >= S.length) {
+                        break;
+                    }
+                    const start = z.index;
+                    const end = start + z[0].length;
+                    if (end === p && start === p) {
+                        q = advanceStringIndex(S, q, this._origUnicode);
+                        continue;
+                    }
+                    A.push(S.slice(p, start));
+                    if (A.length === lim) return A;
+                    p = end;
+                    for (let k = 1; k < z.length; k++) {
+                        A.push(z[k]);
+                        if (A.length === lim) return A;
+                    }
+                    q = end === start ? advanceStringIndex(S, start, this._origUnicode) : end;
+                }
+                A.push(S.slice(p));
+                return A;
             }
 
             _tryBranchesAt(str, pos) {
@@ -900,6 +1185,20 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                 }
 
                 while (searchPos <= str.length) {
+                    if (!this._origSticky && this._leadSeek && this._leadLb) {
+                        this._leadSeek.lastIndex = Math.max(0, searchPos - this._leadLb.maxUnits);
+                        const seekHit = this._leadSeek.exec(str);
+                        if (!seekHit) {
+                            if (isStateful) this.lastIndex = 0;
+                            return null;
+                        }
+                        const minEnd = seekHit.index + this._leadLb.minUnits;
+                        if (minEnd > searchPos) {
+                            searchPos = minEnd;
+                            if (searchPos > str.length) break;
+                        }
+                    }
+
                     this._inner.lastIndex = searchPos;
                     const raw = this._inner.exec(str);
                     if (!raw) {
@@ -913,14 +1212,18 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
 
                     let passed = true;
                     const lbMatches = new Array(this._lookbehinds.length);
+                    const lbSliceStarts = this._origHasIndices ? new Array(this._lookbehinds.length) : null;
                     for (let lbIdx = 0; lbIdx < this._lookbehinds.length; lbIdx++) {
                         const lb = this._lookbehinds[lbIdx];
                         const span = raw.indices ? raw.indices[lb.syntheticGroupIndex] : undefined;
                         if (!span) {
                             lbMatches[lbIdx] = null;
+                            if (lbSliceStarts) lbSliceStarts[lbIdx] = 0;
                             continue;
                         }
-                        const prefix = str.slice(0, span[0]);
+                        const sliceStart = lb.maxUnits < Infinity ? Math.max(0, span[0] - lb.maxUnits) : 0;
+                        if (lbSliceStarts) lbSliceStarts[lbIdx] = sliceStart;
+                        const prefix = (sliceStart === 0 && span[0] === str.length) ? str : str.slice(sliceStart, span[0]);
                         const lbMatch = lb.lbRegex.exec(prefix);
                         lbMatches[lbIdx] = lbMatch;
                         const matched = Boolean(lbMatch);
@@ -951,7 +1254,9 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                                 const lm = lbMatches[entry.lbIdx];
                                 out[origIdx] = lm ? lm[entry.innerCaptureIdx] : undefined;
                                 if (outIndices) {
-                                    outIndices[origIdx] = (lm && lm.indices) ? lm.indices[entry.innerCaptureIdx] : undefined;
+                                    const rawSpan = (lm && lm.indices) ? lm.indices[entry.innerCaptureIdx] : undefined;
+                                    const off = lbSliceStarts ? lbSliceStarts[entry.lbIdx] : 0;
+                                    outIndices[origIdx] = rawSpan ? [rawSpan[0] + off, rawSpan[1] + off] : undefined;
                                 }
                             }
                         }
@@ -1005,11 +1310,13 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                                 for (let lbIdx = 0; lbIdx < this._lookbehinds.length; lbIdx++) {
                                     const lb = this._lookbehinds[lbIdx];
                                     const lm = lbMatches[lbIdx];
+                                    const off = lbSliceStarts ? lbSliceStarts[lbIdx] : 0;
                                     if (!lb.negated && lm && lm.indices && lm.indices.groups) {
                                         const keys = Object.keys(lm.indices.groups);
                                         for (let n = 0; n < keys.length; n++) {
-                                            if (lm.indices.groups[keys[n]] !== undefined) {
-                                                idxGroups[keys[n]] = lm.indices.groups[keys[n]];
+                                            const sp = lm.indices.groups[keys[n]];
+                                            if (sp !== undefined) {
+                                                idxGroups[keys[n]] = off ? [sp[0] + off, sp[1] + off] : sp;
                                             }
                                         }
                                     }
