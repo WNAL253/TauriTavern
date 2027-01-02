@@ -444,15 +444,152 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
         return out;
     }
 
+    function advanceStringIndex(str, index, unicode) {
+        if (!unicode || index + 1 >= str.length) return index + 1;
+        const first = str.charCodeAt(index);
+        if (first < 0xd800 || first > 0xdbff) return index + 1;
+        const second = str.charCodeAt(index + 1);
+        if (second < 0xdc00 || second > 0xdfff) return index + 1;
+        return index + 2;
+    }
+
+    function scanInnerCaptures(innerSource) {
+        let count = 0;
+        const namedGroupNames = [];
+        let inClass = false;
+        let k = 0;
+        while (k < innerSource.length) {
+            const ch = innerSource[k];
+            if (ch === '\\') {
+                k += 2;
+                continue;
+            }
+            if (inClass) {
+                if (ch === ']') inClass = false;
+                k += 1;
+                continue;
+            }
+            if (ch === '[') {
+                inClass = true;
+                k += 1;
+                continue;
+            }
+            if (ch === '(') {
+                if (innerSource.startsWith('(?:', k)
+                    || innerSource.startsWith('(?=', k)
+                    || innerSource.startsWith('(?!', k)
+                    || innerSource.startsWith('(?<=', k)
+                    || innerSource.startsWith('(?<!', k)) {
+                    k += 1;
+                    continue;
+                }
+                count += 1;
+                if (innerSource[k + 1] === '?' && innerSource[k + 2] === '<') {
+                    const gt = innerSource.indexOf('>', k + 3);
+                    if (gt !== -1) {
+                        namedGroupNames.push(innerSource.slice(k + 3, gt));
+                    }
+                }
+            }
+            k += 1;
+        }
+        return { innerCaptureCount: count, namedGroupNames };
+    }
+
+    function splitTopLevelAlternations(pattern) {
+        const branches = [];
+        let depth = 0;
+        let inClass = false;
+        let start = 0;
+        for (let k = 0; k < pattern.length; k++) {
+            const ch = pattern[k];
+            if (ch === '\\') {
+                k += 1;
+                continue;
+            }
+            if (inClass) {
+                if (ch === ']') inClass = false;
+                continue;
+            }
+            if (ch === '[') {
+                inClass = true;
+                continue;
+            }
+            if (ch === '(') depth += 1;
+            else if (ch === ')' && depth > 0) depth -= 1;
+            else if (ch === '|' && depth === 0) {
+                branches.push(pattern.slice(start, k));
+                start = k + 1;
+            }
+        }
+        branches.push(pattern.slice(start));
+        return branches;
+    }
+
+    function remapBranchBackrefs(branchSource, groupStart, totalOrigGroups) {
+        if (groupStart === 0) return branchSource;
+        let out = '';
+        let inClass = false;
+        let k = 0;
+        while (k < branchSource.length) {
+            const ch = branchSource[k];
+            if (ch === '\\') {
+                if (k + 1 >= branchSource.length) {
+                    out += ch;
+                    k += 1;
+                    continue;
+                }
+                const next = branchSource[k + 1];
+                if (!inClass && next >= '1' && next <= '9') {
+                    let j = k + 1;
+                    while (j < branchSource.length && branchSource[j] >= '0' && branchSource[j] <= '9') j++;
+                    const digits = branchSource.slice(k + 1, j);
+                    const num = Number(digits);
+                    if (num >= 1 && num <= totalOrigGroups) {
+                        if (num > groupStart) {
+                            out += '\\' + (num - groupStart);
+                        } else {
+                            out += '(?:)';
+                        }
+                    } else {
+                        out += '\\' + digits;
+                    }
+                    k = j;
+                    continue;
+                }
+                out += branchSource.slice(k, k + 2);
+                k += 2;
+                continue;
+            }
+            if (inClass) {
+                if (ch === ']') inClass = false;
+                out += ch;
+                k += 1;
+                continue;
+            }
+            if (ch === '[') {
+                inClass = true;
+                out += ch;
+                k += 1;
+                continue;
+            }
+            out += ch;
+            k += 1;
+        }
+        return out;
+    }
+
     /**
      * Parses a regex pattern, replaces every (?<=X) / (?<!X) outside character classes
-     * with an empty capturing group `()`, remaps numeric backreferences, and returns
-     * metadata describing each lookbehind assertion.
+     * with an empty capturing group `()`, remaps numeric backreferences, tracks inner
+     * lookbehind captures & named groups, and prepares top-level alternation metadata.
      */
     function rewriteLookbehindPattern(pattern) {
         const lookbehinds = [];
         const syntheticGroups = new Set();
         const origToNewGroup = [];
+        const groupMap = [];
+        const allNamedGroupNames = [];
         let origGroupCount = 0;
         let newGroupCount = 0;
 
@@ -525,11 +662,24 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                     const innerSource = pattern.slice(i + 4, j - 1);
                     newGroupCount += 1;
                     syntheticGroups.add(newGroupCount);
+                    const lbIdx = lookbehinds.length;
+                    const innerInfo = scanInnerCaptures(innerSource);
+                    for (let n = 0; n < innerInfo.namedGroupNames.length; n++) {
+                        allNamedGroupNames.push(innerInfo.namedGroupNames[n]);
+                    }
                     lookbehinds.push({
                         syntheticGroupIndex: newGroupCount,
                         negated,
                         innerSource,
+                        innerCaptureCount: innerInfo.innerCaptureCount,
+                        namedGroupNames: innerInfo.namedGroupNames,
                     });
+                    for (let cIdx = 1; cIdx <= innerInfo.innerCaptureCount; cIdx++) {
+                        origGroupCount += 1;
+                        groupMap[origGroupCount] = negated
+                            ? { source: 'none' }
+                            : { source: 'lb', lbIdx, innerCaptureIdx: cIdx };
+                    }
                     tokens.push({ type: 'raw', text: '()' });
                     i = j;
                     continue;
@@ -543,6 +693,13 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                     origGroupCount += 1;
                     newGroupCount += 1;
                     origToNewGroup[origGroupCount] = newGroupCount;
+                    groupMap[origGroupCount] = { source: 'outer', newIdx: newGroupCount };
+                    if (pattern[i + 1] === '?' && pattern[i + 2] === '<') {
+                        const gt = pattern.indexOf('>', i + 3);
+                        if (gt !== -1) {
+                            allNamedGroupNames.push(pattern.slice(i + 3, gt));
+                        }
+                    }
                 }
                 tokens.push({ type: 'raw', text: ch });
                 i += 1;
@@ -571,10 +728,31 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
             }
         }
 
+        const rawBranches = splitTopLevelAlternations(pattern);
+        let branchMeta = null;
+        if (rawBranches.length > 1) {
+            branchMeta = [];
+            let offset = 0;
+            for (let b = 0; b < rawBranches.length; b++) {
+                const bSrc = rawBranches[b];
+                const info = scanInnerCaptures(bSrc);
+                branchMeta.push({
+                    source: remapBranchBackrefs(bSrc, offset, origGroupCount),
+                    groupStart: offset,
+                    groupCount: info.innerCaptureCount,
+                });
+                offset += info.innerCaptureCount;
+            }
+        }
+
         return {
             strippedSource,
             lookbehinds,
             syntheticGroups,
+            groupMap,
+            totalOrigGroups: origGroupCount,
+            allNamedGroupNames,
+            branchMeta,
         };
     }
 
@@ -596,9 +774,9 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
             constructor(originalSource, originalFlags, compiled) {
                 const normFlags = normalizeFlags(originalFlags);
                 const innerFlags = normalizeFlags(normFlags + 'gd');
-                super(compiled.strippedSource, innerFlags);
+                super(compiled.strippedSource, normFlags);
 
-                const lbFlags = normFlags.replace(/[gyd]/g, '');
+                const lbFlags = normFlags.replace(/[gy]/g, '');
                 this._origSource = originalSource;
                 this._origFlags = normFlags;
                 this._origGlobal = normFlags.includes('g');
@@ -609,10 +787,16 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                 this._origDotAll = normFlags.includes('s');
                 this._origUnicode = normFlags.includes('u');
                 this._syntheticGroups = compiled.syntheticGroups;
+                this._groupMap = compiled.groupMap;
+                this._totalOrigGroups = compiled.totalOrigGroups;
+                this._allNamedGroupNames = compiled.allNamedGroupNames;
+                this._branchMeta = compiled.branchMeta;
+                this._compiledBranches = null;
                 this._inner = new BaseRegExp(compiled.strippedSource, innerFlags);
                 this._lookbehinds = compiled.lookbehinds.map(lb => ({
                     syntheticGroupIndex: lb.syntheticGroupIndex,
                     negated: lb.negated,
+                    namedGroupNames: lb.namedGroupNames,
                     lbRegex: compileInnerLookbehind(lb.innerSource, lbFlags),
                 }));
             }
@@ -633,6 +817,76 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
 
             toString() {
                 return `/${this._origSource}/${this._origFlags}`;
+            }
+
+            test(input) {
+                return this.exec(input) !== null;
+            }
+
+            _tryBranchesAt(str, pos) {
+                if (!this._branchMeta) return null;
+                if (!this._compiledBranches) {
+                    const branchStickyFlags = normalizeFlags(this._origFlags.replace(/g/g, '') + 'y');
+                    this._compiledBranches = this._branchMeta.map(b => ({
+                        regex: new PatchedRegExp('(?:' + b.source + ')', branchStickyFlags),
+                        groupStart: b.groupStart,
+                        groupCount: b.groupCount,
+                    }));
+                }
+                for (let b = 0; b < this._compiledBranches.length; b++) {
+                    const branch = this._compiledBranches[b];
+                    branch.regex.lastIndex = pos;
+                    const m = branch.regex.exec(str);
+                    if (m) {
+                        const out = new Array(1 + this._totalOrigGroups);
+                        out[0] = m[0];
+                        for (let j = 1; j <= branch.groupCount; j++) {
+                            out[branch.groupStart + j] = m[j];
+                        }
+                        out.index = m.index;
+                        out.input = str;
+                        if (this._allNamedGroupNames.length > 0) {
+                            const groups = Object.create(null);
+                            for (let n = 0; n < this._allNamedGroupNames.length; n++) {
+                                groups[this._allNamedGroupNames[n]] = undefined;
+                            }
+                            if (m.groups) {
+                                const keys = Object.keys(m.groups);
+                                for (let n = 0; n < keys.length; n++) {
+                                    groups[keys[n]] = m.groups[keys[n]];
+                                }
+                            }
+                            out.groups = groups;
+                        } else {
+                            out.groups = undefined;
+                        }
+                        if (this._origHasIndices && m.indices) {
+                            const outIndices = new Array(1 + this._totalOrigGroups);
+                            outIndices[0] = m.indices[0];
+                            for (let j = 1; j <= branch.groupCount; j++) {
+                                outIndices[branch.groupStart + j] = m.indices[j];
+                            }
+                            if (this._allNamedGroupNames.length > 0) {
+                                const idxGroups = Object.create(null);
+                                for (let n = 0; n < this._allNamedGroupNames.length; n++) {
+                                    idxGroups[this._allNamedGroupNames[n]] = undefined;
+                                }
+                                if (m.indices.groups) {
+                                    const keys = Object.keys(m.indices.groups);
+                                    for (let n = 0; n < keys.length; n++) {
+                                        idxGroups[keys[n]] = m.indices.groups[keys[n]];
+                                    }
+                                }
+                                outIndices.groups = idxGroups;
+                            } else {
+                                outIndices.groups = undefined;
+                            }
+                            out.indices = outIndices;
+                        }
+                        return out;
+                    }
+                }
+                return null;
             }
 
             exec(input) {
@@ -658,14 +912,18 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                     }
 
                     let passed = true;
-                    for (const lb of this._lookbehinds) {
+                    const lbMatches = new Array(this._lookbehinds.length);
+                    for (let lbIdx = 0; lbIdx < this._lookbehinds.length; lbIdx++) {
+                        const lb = this._lookbehinds[lbIdx];
                         const span = raw.indices ? raw.indices[lb.syntheticGroupIndex] : undefined;
                         if (!span) {
-                            // Assertion was in an untaken alternation branch.
+                            lbMatches[lbIdx] = null;
                             continue;
                         }
                         const prefix = str.slice(0, span[0]);
-                        const matched = lb.lbRegex.test(prefix);
+                        const lbMatch = lb.lbRegex.exec(prefix);
+                        lbMatches[lbIdx] = lbMatch;
+                        const matched = Boolean(lbMatch);
                         if (lb.negated ? matched : !matched) {
                             passed = false;
                             break;
@@ -676,30 +934,110 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
                         if (isStateful) {
                             this.lastIndex = raw.index + raw[0].length;
                         }
-                        const out = [raw[0]];
-                        const outIndices = this._origHasIndices ? [raw.indices[0]] : null;
-                        for (let idx = 1; idx < raw.length; idx++) {
-                            if (this._syntheticGroups.has(idx)) continue;
-                            out.push(raw[idx]);
-                            if (outIndices && raw.indices) {
-                                outIndices.push(raw.indices[idx]);
+                        const out = new Array(1 + this._totalOrigGroups);
+                        out[0] = raw[0];
+                        const outIndices = this._origHasIndices ? new Array(1 + this._totalOrigGroups) : null;
+                        if (outIndices && raw.indices) outIndices[0] = raw.indices[0];
+
+                        for (let origIdx = 1; origIdx <= this._totalOrigGroups; origIdx++) {
+                            const entry = this._groupMap[origIdx];
+                            if (!entry || entry.source === 'none') {
+                                out[origIdx] = undefined;
+                                if (outIndices) outIndices[origIdx] = undefined;
+                            } else if (entry.source === 'outer') {
+                                out[origIdx] = raw[entry.newIdx];
+                                if (outIndices && raw.indices) outIndices[origIdx] = raw.indices[entry.newIdx];
+                            } else if (entry.source === 'lb') {
+                                const lm = lbMatches[entry.lbIdx];
+                                out[origIdx] = lm ? lm[entry.innerCaptureIdx] : undefined;
+                                if (outIndices) {
+                                    outIndices[origIdx] = (lm && lm.indices) ? lm.indices[entry.innerCaptureIdx] : undefined;
+                                }
                             }
                         }
+
                         out.index = raw.index;
                         out.input = raw.input;
-                        out.groups = raw.groups;
+                        if (this._allNamedGroupNames.length > 0) {
+                            const groups = Object.create(null);
+                            for (let n = 0; n < this._allNamedGroupNames.length; n++) {
+                                groups[this._allNamedGroupNames[n]] = undefined;
+                            }
+                            if (raw.groups) {
+                                const keys = Object.keys(raw.groups);
+                                for (let n = 0; n < keys.length; n++) {
+                                    if (raw.groups[keys[n]] !== undefined) {
+                                        groups[keys[n]] = raw.groups[keys[n]];
+                                    }
+                                }
+                            }
+                            for (let lbIdx = 0; lbIdx < this._lookbehinds.length; lbIdx++) {
+                                const lb = this._lookbehinds[lbIdx];
+                                const lm = lbMatches[lbIdx];
+                                if (!lb.negated && lm && lm.groups) {
+                                    const keys = Object.keys(lm.groups);
+                                    for (let n = 0; n < keys.length; n++) {
+                                        if (lm.groups[keys[n]] !== undefined) {
+                                            groups[keys[n]] = lm.groups[keys[n]];
+                                        }
+                                    }
+                                }
+                            }
+                            out.groups = groups;
+                        } else {
+                            out.groups = raw.groups;
+                        }
+
                         if (outIndices) {
-                            outIndices.groups = raw.indices?.groups;
+                            if (this._allNamedGroupNames.length > 0) {
+                                const idxGroups = Object.create(null);
+                                for (let n = 0; n < this._allNamedGroupNames.length; n++) {
+                                    idxGroups[this._allNamedGroupNames[n]] = undefined;
+                                }
+                                if (raw.indices && raw.indices.groups) {
+                                    const keys = Object.keys(raw.indices.groups);
+                                    for (let n = 0; n < keys.length; n++) {
+                                        if (raw.indices.groups[keys[n]] !== undefined) {
+                                            idxGroups[keys[n]] = raw.indices.groups[keys[n]];
+                                        }
+                                    }
+                                }
+                                for (let lbIdx = 0; lbIdx < this._lookbehinds.length; lbIdx++) {
+                                    const lb = this._lookbehinds[lbIdx];
+                                    const lm = lbMatches[lbIdx];
+                                    if (!lb.negated && lm && lm.indices && lm.indices.groups) {
+                                        const keys = Object.keys(lm.indices.groups);
+                                        for (let n = 0; n < keys.length; n++) {
+                                            if (lm.indices.groups[keys[n]] !== undefined) {
+                                                idxGroups[keys[n]] = lm.indices.groups[keys[n]];
+                                            }
+                                        }
+                                    }
+                                }
+                                outIndices.groups = idxGroups;
+                            } else {
+                                outIndices.groups = raw.indices ? raw.indices.groups : undefined;
+                            }
                             out.indices = outIndices;
                         }
                         return out;
+                    }
+
+                    if (this._branchMeta) {
+                        const branchHit = this._tryBranchesAt(str, raw.index);
+                        if (branchHit) {
+                            if (isStateful) {
+                                this.lastIndex = branchHit.index + branchHit[0].length;
+                            }
+                            return branchHit;
+                        }
                     }
 
                     if (this._origSticky) {
                         this.lastIndex = 0;
                         return null;
                     }
-                    searchPos = raw.index + 1;
+                    searchPos = advanceStringIndex(str, raw.index, this._origUnicode);
                 }
 
                 if (isStateful) this.lastIndex = 0;
@@ -708,7 +1046,9 @@ if (typeof globalThis.Element === 'function' && typeof globalThis.Element.protot
         }
 
         function PatchedRegExp(pattern, flags) {
-            const isRegExpObj = pattern instanceof BaseRegExp || pattern instanceof LookbehindRegExp;
+            const isRegExpObj = pattern instanceof BaseRegExp
+                || pattern instanceof LookbehindRegExp
+                || Object.prototype.toString.call(pattern) === '[object RegExp]';
             if (!new.target && isRegExpObj && flags === undefined) {
                 return pattern;
             }

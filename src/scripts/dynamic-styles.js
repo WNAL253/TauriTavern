@@ -64,6 +64,53 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
         return wrappers.map(w => `${w.type}:${w.conditionText}`).join(';');
     }
 
+    const PSEUDO_ELEMENT_HOVER_RE = /::[\w-]+(?::[\w-]+(?:\([^)]*\))?)*:hover/i;
+
+    /**
+     * Splits a CSS selector list on top-level commas while respecting parentheses,
+     * attribute brackets, and quoted strings.
+     * @param {string} selectorText
+     * @returns {string[]}
+     */
+    function splitTopLevelSelectors(selectorText) {
+        const parts = [];
+        let cur = '';
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        let quote = '';
+        for (let i = 0; i < selectorText.length; i++) {
+            const ch = selectorText[i];
+            if (quote) {
+                cur += ch;
+                if (ch === '\\' && i + 1 < selectorText.length) {
+                    cur += selectorText[++i];
+                } else if (ch === quote) {
+                    quote = '';
+                }
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                quote = ch;
+                cur += ch;
+                continue;
+            }
+            if (ch === '(') parenDepth++;
+            else if (ch === ')' && parenDepth > 0) parenDepth--;
+            else if (ch === '[') bracketDepth++;
+            else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+            else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+                const trimmed = cur.trim();
+                if (trimmed) parts.push(trimmed);
+                cur = '';
+                continue;
+            }
+            cur += ch;
+        }
+        const trimmed = cur.trim();
+        if (trimmed) parts.push(trimmed);
+        return parts;
+    }
+
     /**
      * Processes the CSS rules and separates selectors for hover and focus
      * @param {CSSRuleList} rules - The CSS rules to process
@@ -79,7 +126,7 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
                 processImportedStylesheet(rule.styleSheet, [...wrappers, ...extra]);
             } else if (rule instanceof CSSStyleRule) {
                 // Separate multiple selectors on a rule
-                const selectors = rule.selectorText.split(',').map(s => s.trim());
+                const selectors = splitTopLevelSelectors(rule.selectorText);
 
                 // We collect all hover and focus rules to be able to later decide which hover rules don't have a matching focus rule
                 selectors.forEach(selector => {
@@ -88,6 +135,9 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
                         // We currently do nothing here. Rules containing both hover and focus are very specific and should never be automatically touched
                     }
                     else if (isHover) {
+                        if (PSEUDO_ELEMENT_HOVER_RE.test(selector)) {
+                            return;
+                        }
                         const baseSelector = selector.replace(/:hover/g, PLACEHOLDER).trim();
                         hoverRules.push({ baseSelector, rule, wrappers: [...wrappers] });
                     } else if (isFocus) {
@@ -130,6 +180,16 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
     // Now finally create the dynamic focus rules
     hoverRules.forEach(({ baseSelector, rule, wrappers }) => {
         if (!focusRules.has(`${baseSelector}|${wrapperSignature(wrappers)}`)) {
+            // Filter out sub-selectors that attach :hover onto a pseudo-element (e.g. ::-webkit-scrollbar-track:hover),
+            // since rewriting them to :focus-visible produces invalid CSS in WebKit/Safari.
+            const validFocusSelectors = splitTopLevelSelectors(rule.selectorText)
+                .filter(sel => sel.includes(':hover') && !PSEUDO_ELEMENT_HOVER_RE.test(sel))
+                .map(sel => sel.replace(/:hover/g, ':focus-visible'));
+
+            if (validFocusSelectors.length === 0) {
+                return;
+            }
+
             // Only initialize the dynamic stylesheet if needed
             targetStyleSheet ??= getDynamicStyleSheet({ fromExtension });
 
@@ -139,7 +199,7 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
             // :focus-visible counterpart, which will make the styling work the same for keyboard and mouse.
             // If something like :focus-within or a more specific selector like `.blah:has(:focus-visible)` for elements inside,
             // it should be manually defined in CSS.
-            const focusSelector = rule.selectorText.replace(/:hover/g, ':focus-visible');
+            const focusSelector = validFocusSelectors.join(', ');
             let focusRule = `${focusSelector} { ${rule.style.cssText} }`;
 
             // Wrap the generated rule into the same @media/@supports/@container chain (if any)
